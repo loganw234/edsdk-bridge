@@ -1,0 +1,41 @@
+# Official Canon SDK archives, extracted libraries, headers, and docs (NEVER COMMIT)
+EDSDK/
+EDSDK_64/
+EDSDK*.zip
+CameraControlAPI*.zip
+*.dll
+*.so
+*.so.*
+*.dylib
+*.lib
+*.framework/
+EDSDK.h
+EDSDKTypes.h
+EDSDKErrors.h
+EDSDK_API_*.pdf
+EDSDK_for_RAW_Develop.pdf
+CameraControlAPI_*.pdf
+
+# Python build / test / cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Local captures, logs, and scratch
+captures/
+logs/
+.scratch/
+*.log
+.DS_Store
+Thumbs.db
