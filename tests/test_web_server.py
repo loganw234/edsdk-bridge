@@ -89,9 +89,24 @@ def test_web_server_end_to_end_liveview_capture_workflows_and_zero_leaks(tmp_pat
                 chunk = r.read(128)
                 assert b"--edsdkframe" in chunk and b"image/jpeg" in chunk
 
-            rc, _ = _http_json(base, "POST", "/api/focus/drive", {"direction": "far", "speed": 2, "steps": 2})
+            rc, drv = _http_json(base, "POST", "/api/focus/drive", {"direction": "far", "speed": 2, "steps": 2})
             assert rc == 200
             assert sdk.camera_state(1).focus_position == 4
+            assert drv["focus"]["position"] == 8  # 2 steps * weight 4
+            assert drv["focus"]["absolute_encoder"] is False
+
+            # Mark A at +8, seek to +29 (delta +21 -> 1*16 + 1*4 + 1*1 = 3 pulses), mark B, verify span
+            rc, mk_a = _http_json(base, "POST", "/api/focus/mark", {"action": "set_a"})
+            assert rc == 200 and mk_a["focus"]["mark_a"] == 8
+            rc, sk = _http_json(base, "POST", "/api/focus/seek", {"target": 29, "max_speed": 3})
+            assert rc == 200 and sk["moved"] == 21 and sk["pulses"] == 3 and sk["focus"]["position"] == 29
+            rc, mk_b = _http_json(base, "POST", "/api/focus/mark", {"action": "set_b"})
+            assert rc == 200 and mk_b["focus"]["mark_b"] == 29 and mk_b["focus"]["span_ab"] == 21
+            rc, mk_z = _http_json(base, "POST", "/api/focus/mark", {"action": "zero"})
+            assert rc == 200 and mk_z["focus"]["position"] == 0 and mk_z["focus"]["mark_a"] == -21
+            rc, bad_sk = _http_json(base, "POST", "/api/focus/seek", {"target": 999})
+            assert rc == 400 and bad_sk["ok"] is False
+
             rc, _ = _http_json(base, "POST", "/api/focus/point", {"x": 500, "y": 500})
             assert rc == 200
             rc, _ = _http_json(base, "POST", "/api/liveview/stop", {})

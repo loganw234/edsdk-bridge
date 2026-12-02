@@ -3,6 +3,16 @@ const $ = (id) => document.getElementById(id);
 const state = {
   connected: false,
   liveView: false,
+  focus: {
+    position: 0,
+    min: -80,
+    max: 80,
+    mark_a: null,
+    mark_b: null,
+    span_ab: null,
+    note: "Relative step tracker (no absolute lens encoder)",
+  },
+  focusDragging: false,
   brackets: [
     { name: "Under -1EV", iso: "", aperture: "", shutter_speed: "1/250", frames: 1 },
     { name: "Base 0EV", iso: "", aperture: "", shutter_speed: "1/125", frames: 1 },
@@ -37,14 +47,60 @@ async function api(method, path, body = null) {
 
 function setControlsEnabled(enabled) {
   const ids = [
-    "btn-disconnect", "btn-sync", "btn-lv-start", "btn-af",
+    "btn-disconnect", "btn-sync", "btn-lv-start",
     "exp-iso", "exp-av", "exp-tv", "btn-apply-exp",
     "btn-shoot", "btn-bulb", "btn-brk-gen", "btn-brk-validate", "btn-brk-run",
     "btn-fs-run", "btn-int-run", "btn-card-list", "btn-card-dl",
   ];
   for (const id of ids) $(id).disabled = !enabled;
-  $("btn-lv-stop").disabled = !enabled || !state.liveView;
-  document.querySelectorAll(".focus-btn").forEach((b) => { b.disabled = !enabled || !state.liveView; });
+  const lvReady = enabled && state.liveView;
+  $("btn-lv-stop").disabled = !lvReady;
+  $("btn-af").disabled = !lvReady;
+  $("focus-slider").disabled = !lvReady;
+  $("btn-focus-zero").disabled = !lvReady;
+  $("btn-focus-set-a").disabled = !lvReady;
+  $("btn-focus-set-b").disabled = !lvReady;
+  $("btn-focus-go-a").disabled = !lvReady || state.focus.mark_a === null;
+  $("btn-focus-go-b").disabled = !lvReady || state.focus.mark_b === null;
+  $("btn-focus-clear").disabled = !lvReady || (state.focus.mark_a === null && state.focus.mark_b === null);
+  document.querySelectorAll(".focus-btn").forEach((b) => { b.disabled = !lvReady; });
+}
+
+function renderFocus(focus) {
+  if (!focus) return;
+  state.focus = focus;
+  const slider = $("focus-slider");
+  slider.min = String(focus.min);
+  slider.max = String(focus.max);
+  if (!state.focusDragging) {
+    slider.value = String(focus.position);
+    const sign = focus.position > 0 ? "+" : "";
+    $("focus-pos-val").textContent = `${sign}${focus.position}`;
+  }
+  $("focus-min-lbl").textContent = String(focus.min);
+  $("focus-max-lbl").textContent = focus.max > 0 ? `+${focus.max}` : String(focus.max);
+  $("focus-note").textContent = focus.note || "Relative step tracker (no absolute lens encoder)";
+
+  const range = Math.max(1, focus.max - focus.min);
+  const placePin = (elId, val) => {
+    const pin = $(elId);
+    if (val === null || val === undefined) {
+      pin.classList.add("hidden");
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, ((val - focus.min) / range) * 100));
+    pin.style.left = `${pct}%`;
+    pin.classList.remove("hidden");
+  };
+  placePin("focus-pin-a", focus.mark_a);
+  placePin("focus-pin-b", focus.mark_b);
+
+  const parts = [];
+  if (focus.mark_a !== null) parts.push(`A=${focus.mark_a}`);
+  if (focus.mark_b !== null) parts.push(`B=${focus.mark_b}`);
+  if (focus.span_ab !== null) parts.push(`Span=${focus.span_ab}`);
+  $("focus-span-lbl").textContent = parts.join(" · ");
+  setControlsEnabled(state.connected);
 }
 
 function populateSelect(sel, items, current) {
@@ -146,6 +202,7 @@ function applyStatus(data) {
 
   renderGallery(data.recent_captures || []);
   renderJob(data.active_job);
+  if (data.focus) renderFocus(data.focus);
   setControlsEnabled(state.connected);
 }
 
@@ -289,19 +346,67 @@ function bindEvents() {
   document.querySelectorAll(".focus-btn").forEach((b) => {
     b.addEventListener("click", async () => {
       try {
-        await api("POST", "/api/focus/drive", {
+        const res = await api("POST", "/api/focus/drive", {
           direction: b.dataset.dir,
           speed: Number(b.dataset.speed),
           steps: 1,
         });
+        if (res.focus) renderFocus(res.focus);
       } catch (err) { showAlert(err.message); }
     });
   });
 
   $("btn-af").addEventListener("click", async () => {
     try {
-      await api("POST", "/api/focus/af", {});
-      showAlert("Autofocus triggered", true);
+      const res = await api("POST", "/api/focus/af", {});
+      if (res.focus) renderFocus(res.focus);
+      showAlert("Autofocus completed (relative tracker reset to 0)", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  const slider = $("focus-slider");
+  slider.addEventListener("input", () => {
+    state.focusDragging = true;
+    const target = Number(slider.value);
+    const delta = target - state.focus.position;
+    const dir = delta > 0 ? `Far +${delta}` : (delta < 0 ? `Near ${delta}` : "no change");
+    const sign = target > 0 ? "+" : "";
+    $("focus-pos-val").textContent = `${sign}${target} (${dir})`;
+  });
+  slider.addEventListener("change", async () => {
+    state.focusDragging = false;
+    const target = Number(slider.value);
+    try {
+      const res = await api("POST", "/api/focus/seek", { target, max_speed: 3 });
+      if (res.focus) renderFocus(res.focus);
+    } catch (err) {
+      renderFocus(state.focus);
+      showAlert(err.message);
+    }
+  });
+
+  const markAction = async (action) => {
+    try {
+      const res = await api("POST", "/api/focus/mark", { action });
+      if (res.focus) renderFocus(res.focus);
+    } catch (err) { showAlert(err.message); }
+  };
+  $("btn-focus-zero").addEventListener("click", () => markAction("zero"));
+  $("btn-focus-set-a").addEventListener("click", () => markAction("set_a"));
+  $("btn-focus-set-b").addEventListener("click", () => markAction("set_b"));
+  $("btn-focus-clear").addEventListener("click", () => markAction("clear_marks"));
+  $("btn-focus-go-a").addEventListener("click", async () => {
+    if (state.focus.mark_a === null) return;
+    try {
+      const res = await api("POST", "/api/focus/seek", { target: state.focus.mark_a, max_speed: 3 });
+      if (res.focus) renderFocus(res.focus);
+    } catch (err) { showAlert(err.message); }
+  });
+  $("btn-focus-go-b").addEventListener("click", async () => {
+    if (state.focus.mark_b === null) return;
+    try {
+      const res = await api("POST", "/api/focus/seek", { target: state.focus.mark_b, max_speed: 3 });
+      if (res.focus) renderFocus(res.focus);
     } catch (err) { showAlert(err.message); }
   });
 

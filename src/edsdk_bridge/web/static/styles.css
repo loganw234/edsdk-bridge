@@ -110,6 +110,59 @@ body {
 }
 .focus-bar .label { color: var(--muted); font-size: 12px; margin-right: 4px; }
 
+.focus-slider-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.focus-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.focus-slider-head .label { color: var(--text); }
+.focus-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.slider-track-box {
+  position: relative;
+  flex: 1;
+  padding-top: 14px;
+}
+.slider-track-box input[type="range"] {
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.focus-pin {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.focus-pin.pin-a { background: #1e4620; color: var(--ok); }
+.focus-pin.pin-b { background: #4a3410; color: var(--warn); }
+.focus-marks-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .telemetry-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

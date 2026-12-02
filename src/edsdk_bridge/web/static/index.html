@@ -55,6 +55,30 @@
           <button class="btn small focus-btn" data-dir="far" data-speed="2" disabled>Far 2 &raquo;</button>
           <button class="btn small focus-btn" data-dir="far" data-speed="3" disabled>Far 3 &raquo;&raquo;</button>
         </div>
+        <div class="focus-slider-panel">
+          <div class="focus-slider-head">
+            <span class="label">Relative Focus: <strong id="focus-pos-val" class="mono">0</strong></span>
+            <span class="muted" id="focus-note">Relative step tracker (no absolute lens encoder)</span>
+          </div>
+          <div class="focus-slider-wrap">
+            <span class="muted mono" id="focus-min-lbl">-80</span>
+            <div class="slider-track-box">
+              <div id="focus-pin-a" class="focus-pin pin-a hidden" title="Focus Mark A">A</div>
+              <div id="focus-pin-b" class="focus-pin pin-b hidden" title="Focus Mark B">B</div>
+              <input id="focus-slider" type="range" min="-80" max="80" step="1" value="0" disabled>
+            </div>
+            <span class="muted mono" id="focus-max-lbl">+80</span>
+          </div>
+          <div class="focus-marks-bar">
+            <button id="btn-focus-zero" class="btn small" disabled title="Set current focus plane as 0">Zero</button>
+            <button id="btn-focus-set-a" class="btn small" disabled>Set A</button>
+            <button id="btn-focus-go-a" class="btn small" disabled>Go A</button>
+            <button id="btn-focus-set-b" class="btn small" disabled>Set B</button>
+            <button id="btn-focus-go-b" class="btn small" disabled>Go B</button>
+            <button id="btn-focus-clear" class="btn small" disabled>Clear A/B</button>
+            <span class="muted mono" id="focus-span-lbl"></span>
+          </div>
+        </div>
       </div>
 
       <div class="card">

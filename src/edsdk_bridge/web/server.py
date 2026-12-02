@@ -104,7 +104,53 @@ class BridgeWebController:
         self._active_job: _JobState | None = None
         self._job_history: list[_JobState] = []
 
+        # Relative focus position tracker (EDSDK DriveLensEvf is relative-only on bodies
+        # such as EOS R10 where kEdsPropID_FocusPosition returns PROTECTION_VIOLATION).
+        self._focus_pos = 0
+        self._focus_min = -80
+        self._focus_max = 80
+        self._focus_mark_a: int | None = None
+        self._focus_mark_b: int | None = None
+        self._focus_note = "Relative step tracker (no absolute lens encoder)"
+
         self._registry = ToolRegistry(manager)
+
+    _FOCUS_SPEED_WEIGHTS: dict[int, int] = {1: 1, 2: 4, 3: 16}
+
+    def _reset_focus_tracker(self, note: str = "Relative step tracker (no absolute lens encoder)") -> None:
+        with self._lock:
+            self._focus_pos = 0
+            self._focus_min = -80
+            self._focus_max = 80
+            self._focus_mark_a = None
+            self._focus_mark_b = None
+            self._focus_note = note
+
+    def _expand_focus_bounds(self, pos: int) -> None:
+        while pos < self._focus_min:
+            self._focus_min -= 40
+        while pos > self._focus_max:
+            self._focus_max += 40
+
+    def _focus_state_dict(self) -> dict[str, Any]:
+        with self._lock:
+            span = (
+                abs(self._focus_mark_b - self._focus_mark_a)
+                if self._focus_mark_a is not None and self._focus_mark_b is not None
+                else None
+            )
+            return {
+                "mode": "relative_steps",
+                "absolute_encoder": False,
+                "position": self._focus_pos,
+                "min": self._focus_min,
+                "max": self._focus_max,
+                "mark_a": self._focus_mark_a,
+                "mark_b": self._focus_mark_b,
+                "span_ab": span,
+                "speed_weights": dict(self._FOCUS_SPEED_WEIGHTS),
+                "note": self._focus_note,
+            }
 
     @property
     def capture_root(self) -> Path:
@@ -206,9 +252,10 @@ class BridgeWebController:
             self._session = session
             self._unsub_events = session.subscribe_events(self._on_camera_event)
             self._live_view_active = False
+            self._reset_focus_tracker()
             snap = session.snapshot()
         self._emit_event({"type": "status", "connected": True, "model": snap["info"]["model"]})
-        return {"connected": True, "snapshot": snap}
+        return {"connected": True, "snapshot": snap, "focus": self._focus_state_dict()}
 
     def disconnect(self) -> dict[str, Any]:
         with self._lock:
@@ -245,6 +292,7 @@ class BridgeWebController:
                 "live_view_output": self._live_view_output,
                 "capture_root": str(self._capture_root),
                 "snapshot": snap,
+                "focus": self._focus_state_dict(),
                 "active_job": job,
                 "recent_captures": list(self._recent_captures[:24]),
             }
@@ -306,17 +354,107 @@ class BridgeWebController:
     def drive_focus(self, body: dict[str, Any]) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
-        direction = str(body.get("direction", "far"))
+        direction = str(body.get("direction", "far")).lower().strip()
         speed = int(body.get("speed", 2))
         steps = int(body.get("steps", 1))
         cam.drive_focus(direction, speed=speed, steps=steps)
-        return {"direction": direction, "speed": speed, "steps": steps}
+        sign = 1 if direction == "far" else -1
+        weight = self._FOCUS_SPEED_WEIGHTS.get(speed, 1)
+        with self._lock:
+            self._focus_pos += sign * weight * steps
+            self._expand_focus_bounds(self._focus_pos)
+            self._focus_note = "Relative step tracker (no absolute lens encoder)"
+        return {
+            "direction": direction,
+            "speed": speed,
+            "steps": steps,
+            "focus": self._focus_state_dict(),
+        }
+
+    def seek_focus(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Drive focus toward a relative slider target using greedy multi-speed pulses."""
+        self._require_no_active_job()
+        cam = self._require_session()
+        target = int(body["target"])
+        max_speed = int(body.get("max_speed", 3))
+        if max_speed not in (1, 2, 3):
+            raise RefusalError(
+                f"max_speed must be 1, 2, or 3 (got {max_speed}).",
+                capability="focus_seek",
+                requested=max_speed,
+                allowed=[1, 2, 3],
+            )
+        with self._lock:
+            delta = target - self._focus_pos
+        if abs(delta) > 400:
+            raise RefusalError(
+                f"Single focus seek delta ({delta}) exceeds safety cap of +/-400 units.",
+                capability="focus_seek",
+                requested=delta,
+            )
+        if delta == 0:
+            return {"moved": 0, "pulses": 0, "focus": self._focus_state_dict()}
+
+        direction = "far" if delta > 0 else "near"
+        remaining = abs(delta)
+        sign = 1 if delta > 0 else -1
+        pulses_sent = 0
+        moved = 0
+        # Decompose into coarse-to-fine pulses up to max_speed
+        for speed in (3, 2, 1):
+            if speed > max_speed:
+                continue
+            w = self._FOCUS_SPEED_WEIGHTS[speed]
+            count = remaining // w
+            if count > 0:
+                cam.drive_focus(direction, speed=speed, steps=count)
+                pulses_sent += count
+                step_units = count * w
+                remaining -= step_units
+                moved += sign * step_units
+                with self._lock:
+                    self._focus_pos += sign * step_units
+                    self._expand_focus_bounds(self._focus_pos)
+        with self._lock:
+            self._focus_note = "Relative step tracker (no absolute lens encoder)"
+        return {"moved": moved, "pulses": pulses_sent, "focus": self._focus_state_dict()}
+
+    def mark_focus(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Update relative focus origin (Zero) or A/B rack-focus markers."""
+        action = str(body.get("action", "")).lower().strip()
+        with self._lock:
+            if action == "zero":
+                shift = self._focus_pos
+                self._focus_pos = 0
+                if self._focus_mark_a is not None:
+                    self._focus_mark_a -= shift
+                if self._focus_mark_b is not None:
+                    self._focus_mark_b -= shift
+                self._focus_min = min(-80, self._focus_mark_a or 0, self._focus_mark_b or 0)
+                self._focus_max = max(80, self._focus_mark_a or 0, self._focus_mark_b or 0)
+                self._focus_note = "Zeroed at current focus plane"
+            elif action == "set_a":
+                self._focus_mark_a = self._focus_pos
+            elif action == "set_b":
+                self._focus_mark_b = self._focus_pos
+            elif action == "clear_marks":
+                self._focus_mark_a = None
+                self._focus_mark_b = None
+            else:
+                raise RefusalError(
+                    f"Unsupported focus mark action '{action}'.",
+                    capability="focus_mark",
+                    requested=action,
+                    allowed=["zero", "set_a", "set_b", "clear_marks"],
+                )
+        return {"action": action, "focus": self._focus_state_dict()}
 
     def autofocus(self) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
         cam.autofocus()
-        return {"autofocus": "triggered"}
+        self._reset_focus_tracker("Reset to 0 after AF (camera moved lens directly)")
+        return {"autofocus": "triggered", "focus": self._focus_state_dict()}
 
     def set_af_point(self, body: dict[str, Any]) -> dict[str, Any]:
         self._require_no_active_job()
@@ -748,6 +886,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_call(ctrl.stop_live_view)
         elif path == "/api/focus/drive":
             self._handle_api_call(lambda: ctrl.drive_focus(self._read_json_body()))
+        elif path == "/api/focus/seek":
+            self._handle_api_call(lambda: ctrl.seek_focus(self._read_json_body()))
+        elif path == "/api/focus/mark":
+            self._handle_api_call(lambda: ctrl.mark_focus(self._read_json_body()))
         elif path == "/api/focus/af":
             self._handle_api_call(ctrl.autofocus)
         elif path == "/api/focus/point":
