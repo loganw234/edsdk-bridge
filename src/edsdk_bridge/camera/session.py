@@ -277,16 +277,13 @@ class CameraSession:
         if sys.platform == "win32":
             err = raw.EdsCreateFileStreamEx(str(out_path), disp, access, ctypes.byref(stream))
             check_eds_error(err, "EdsCreateFileStreamEx")
-        elif sys.platform == "darwin":
+        else:
+            # Both macOS and Linux use UTF-8 char* with EdsCreateFileStream (on Linux x86_64
+            # libEDSDK.so v13.21.10, EdsCreateFileStreamEx returns EDS_ERR_FILE_NOT_FOUND 0x22).
             err = raw.EdsCreateFileStream(
                 str(out_path).encode("utf-8"), disp, access, ctypes.byref(stream)
             )
             check_eds_error(err, "EdsCreateFileStream")
-        else:
-            err = raw.EdsCreateFileStreamEx(
-                str(out_path).encode("utf-8"), disp, access, ctypes.byref(stream)
-            )
-            check_eds_error(err, "EdsCreateFileStreamEx")
         return stream
 
     def _unique_dest_path(self, dest_dir: Path, safe_name: str, prefix: str = "") -> Path:
