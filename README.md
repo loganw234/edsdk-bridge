@@ -4,6 +4,12 @@ Unofficial, cross-platform Python bindings and capability-driven camera control 
 
 > **Licensing notice:** Canon EDSDK is proprietary software owned by Canon Inc. This repository contains **zero** Canon binaries, headers, or documentation. To talk to real hardware, register with the Canon Developer Programme, download the official EDSDK for your OS, and point `EDSDK_PATH` (or `EdSdkLoader.load(path=...)`) at your local `EDSDK.dll` / `libEDSDK.so` / `EDSDK.framework/EDSDK`.
 
+## Browser Studio (`edsdk-bridge web`)
+
+![edsdk-bridge Browser Studio connected to a live Canon EOS R10 with MJPEG Live View](docs/studio_screenshot.png)
+
+*Zero-dependency browser studio running live against a Canon EOS R10 over USB: MJPEG Live View, click-to-AF, manual lens-drive focus jog, capability-driven exposure controls, single/bulb capture, EV bracketing, focus stacking, intervalometer, SD card browser, SSE events, and AI-agent `ToolRegistry` explorer.*
+
 ## Start here: one command answers "does it still hold?"
 
 ```bash
