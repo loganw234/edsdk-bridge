@@ -49,6 +49,7 @@ function setControlsEnabled(enabled) {
   const ids = [
     "btn-disconnect", "btn-sync", "btn-lv-start",
     "exp-iso", "exp-av", "exp-tv", "btn-apply-exp",
+    "wb-mode", "wb-temp", "btn-apply-wb",
     "btn-shoot", "btn-bulb", "btn-brk-gen", "btn-brk-validate", "btn-brk-run",
     "btn-fs-run", "btn-int-run", "btn-card-list", "btn-card-dl",
     "btn-ir-shoot-prep", "btn-astro-seq",
@@ -186,6 +187,12 @@ function applyStatus(data) {
     populateSelect($("exp-iso"), capabilities.iso.allowed_display, exposure.iso);
     populateSelect($("exp-av"), capabilities.aperture.allowed_display, exposure.aperture);
     populateSelect($("exp-tv"), capabilities.shutter_speed.allowed_display, exposure.shutter_speed);
+    if (data.snapshot.white_balance) {
+      const wb = data.snapshot.white_balance;
+      populateSelect($("wb-mode"), wb.allowed_modes, wb.mode);
+      const temps = (wb.allowed_temperatures_k || []).map(String);
+      populateSelect($("wb-temp"), temps, wb.color_temperature_k ? String(wb.color_temperature_k) : "");
+    }
   } else {
     $("model-badge").textContent = "Disconnected";
     ["t-model", "t-fw", "t-body", "t-batt", "t-mode", "t-shots", "t-fs"].forEach((id) => { $(id).textContent = "--"; });
@@ -449,6 +456,19 @@ function bindEvents() {
       });
       await refreshStatus();
       showAlert("Exposure applied and verified", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-apply-wb").addEventListener("click", async () => {
+    try {
+      const mode = $("wb-mode").value || null;
+      const tempVal = $("wb-temp").value;
+      await api("POST", "/api/white-balance", {
+        mode,
+        color_temperature_k: mode === "ColorTemp" && tempVal ? Number(tempVal) : null,
+      });
+      await refreshStatus();
+      showAlert("White balance applied", true);
     } catch (err) { showAlert(err.message); }
   });
 

@@ -16,17 +16,20 @@ from edsdk_bridge.errors import (
     UnsupportedCapabilityError,
     check_eds_error,
 )
+from edsdk_bridge.imaging import imaging_status
 from edsdk_bridge.models import (
     CameraDescriptor,
     CameraEvent,
     CameraInfo,
     CaptureResult,
     DownloadedFile,
+    EvfHistogram,
     ExposureSettings,
     FocusShiftConfig,
     LiveViewFrame,
     PropertyCapability,
     VolumeFileEntry,
+    WhiteBalanceState,
 )
 from edsdk_bridge.runtime import EdSdkActor
 from edsdk_bridge.workflows import (
@@ -65,6 +68,7 @@ __all__ = [
     "EdSdkError",
     "EdSdkLoader",
     "EdsErrorCode",
+    "EvfHistogram",
     "ExposureSettings",
     "FocusShiftConfig",
     "FocusStackPlan",
@@ -82,10 +86,12 @@ __all__ = [
     "ToolSpec",
     "UnsupportedCapabilityError",
     "VolumeFileEntry",
+    "WhiteBalanceState",
     "__version__",
     "check_eds_error",
     "error_name",
     "generate_ev_brackets",
+    "imaging_status",
     "run_bracket_sequence",
     "run_focus_stack",
     "run_intervalometer",

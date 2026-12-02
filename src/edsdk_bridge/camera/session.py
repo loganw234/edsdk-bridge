@@ -1377,10 +1377,15 @@ class CameraSession:
         except UnsupportedCapabilityError:
             focus_shift = None
             focus_shift_supported = False
+        try:
+            white_balance: dict[str, Any] | None = self.get_white_balance().to_dict()
+        except EdSdkError:
+            white_balance = None
         return {
             "info": info.to_dict(),
             "exposure": exposure.to_dict(),
             "capabilities": {k: v.to_dict() for k, v in caps.items()},
+            "white_balance": white_balance,
             "focus_shift_supported": focus_shift_supported,
             "focus_shift": focus_shift,
         }

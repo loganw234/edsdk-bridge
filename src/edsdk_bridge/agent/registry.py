@@ -253,6 +253,38 @@ class ToolRegistry:
 
         self._register(
             ToolSpec(
+                name="get_white_balance",
+                description="Read current White Balance mode, Kelvin color temperature, and live allowed choices.",
+                mutates_hardware=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {"camera_index": _camera_index_prop()},
+                    "additionalProperties": False,
+                },
+            ),
+            self._tool_get_white_balance,
+        )
+
+        self._register(
+            ToolSpec(
+                name="set_white_balance",
+                description="Set White Balance mode (e.g. Auto, Daylight, ColorTemp) and/or Kelvin color temperature.",
+                mutates_hardware=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "camera_index": _camera_index_prop(),
+                        "mode": {"type": "string"},
+                        "color_temperature_k": {"type": "integer", "minimum": 1500, "maximum": 15000},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            self._tool_set_white_balance,
+        )
+
+        self._register(
+            ToolSpec(
                 name="run_brackets",
                 description="Validate and execute an exposure bracketing sequence.",
                 mutates_hardware=True,
@@ -364,6 +396,26 @@ class ToolRegistry:
         payload = frame.to_dict()
         payload["output_path"] = str(out_path)
         return payload
+
+    def _tool_get_white_balance(self, args: dict[str, Any]) -> dict[str, Any]:
+        idx = int(args.get("camera_index", 0))
+        with self._manager.open(idx) as cam:
+            wb_fn = getattr(cam, "get_white_balance", None)
+            if not callable(wb_fn):
+                raise RefusalError("Backend does not expose get_white_balance().", capability="white_balance")
+            return wb_fn().to_dict()
+
+    def _tool_set_white_balance(self, args: dict[str, Any]) -> dict[str, Any]:
+        idx = int(args.get("camera_index", 0))
+        with self._manager.open(idx) as cam:
+            wb_fn = getattr(cam, "set_white_balance", None)
+            if not callable(wb_fn):
+                raise RefusalError("Backend does not expose set_white_balance().", capability="white_balance")
+            temp = args.get("color_temperature_k")
+            return wb_fn(
+                mode=args.get("mode"),
+                color_temperature_k=int(temp) if temp is not None else None,
+            ).to_dict()
 
     def _tool_run_brackets(self, args: dict[str, Any]) -> dict[str, Any]:
         idx = int(args.get("camera_index", 0))

@@ -327,6 +327,15 @@ class BridgeWebController:
         )
         return {"exposure": exp.to_dict()}
 
+    def set_white_balance(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        mode = body.get("mode")
+        temp_raw = body.get("color_temperature_k")
+        temp_k = int(temp_raw) if temp_raw not in (None, "") else None
+        wb = cam.set_white_balance(mode=str(mode) if mode not in (None, "") else None, color_temperature_k=temp_k)
+        return {"white_balance": wb.to_dict()}
+
     def start_live_view(self, output: str = "pc") -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
@@ -1120,6 +1129,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_call(ctrl.disconnect)
         elif path == "/api/exposure":
             self._handle_api_call(lambda: ctrl.set_exposure(self._read_json_body()))
+        elif path == "/api/white-balance":
+            self._handle_api_call(lambda: ctrl.set_white_balance(self._read_json_body()))
         elif path == "/api/liveview/start":
             self._handle_api_call(
                 lambda: ctrl.start_live_view(str(self._read_json_body().get("output", "pc")))

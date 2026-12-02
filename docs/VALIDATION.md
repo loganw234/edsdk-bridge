@@ -282,3 +282,19 @@ python -u tools/check.py --control
   - `prep_ir_raw(..., output_format="jpeg")` -> `12,695,718` B; `850nm_mono` -> `9,052,083` B.
   - `raw_to_fits_16bit(...)` -> `6024x4020`, `bayer=RGGB`, `48,435,840` B (`block_aligned=True`, exact multiple of 2880 B).
   - `R100_IR_ASTRO_LIVE: PASS`.
+
+
+---
+
+## 2026-12-01 — Release Engineering, CI, Packaging Audit & Live R100 Astro Calibration
+
+- **Scope added:**
+  - `.github/workflows/ci.yml`: GitHub Actions CI across Windows/Ubuntu/macOS (Python 3.10 & 3.12 zero-dep core + `--control`, optional `[imaging]` matrix, and wheel/sdist packaging + clean-venv smoke test).
+  - `CHANGELOG.md`, updated `README.md` (hardware/OS verification matrix, `[imaging]` install & CLI docs, live hardware notes), updated `PLAN.md`, SPDX `license = "MIT"` + `license-files = ["LICENSE"]` in `pyproject.toml`.
+  - White Balance (`get_white_balance` / `set_white_balance`) wired into `CameraSession.snapshot()`, `ToolRegistry` (11 tools), and the Browser Studio Exposure tab (`POST /api/white-balance`); top-level exports updated (`EvfHistogram`, `WhiteBalanceState`, `imaging_status`).
+- **Packaging & clean zero-dep venv audit:**
+  - `python -m build`: zero warnings, `edsdk_bridge-0.1.0-py3-none-any.whl` (42 files, static web assets present, 0 forbidden files), `edsdk_bridge-0.1.0.tar.gz` (70 files, 0 forbidden files).
+  - Clean venv `--no-deps` install: `edsdk-bridge --fake-profile r100 --json inspect` & `imaging-status` -> `CLEAN_VENV_ZERO_DEP: PASS (model=Canon EOS R100, wb=Auto, imaging_ready=False)`.
+- **Live EOS R100 end-to-end Astro calibration (`lights=2`, `darks=2`):**
+  - `run_intervalometer(..., write_manifest=True)` + `calibrate_astro_session()` -> `R100_ASTRO_CAL: PASS lights=2 darks=2 master_dark=48435840B preview=5980281B manifests=(session_manifest.json, session_manifest.json)`.
+- **Gates:** `VERDICT: PASS (5 passed, 0 skipped, 0 failed)` (`63` files IP-clean, `43 passed in 2.81s`), `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`, `node_check_rc=0`.

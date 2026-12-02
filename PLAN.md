@@ -27,7 +27,7 @@ Inspected `EDSDK_v13.21.10_{Windows,Linux}.zip` and Canon CCAPI v1.4.0 specifica
   - Transport-agnostic `CameraBackend` protocol, `CameraManager`, `CameraSession`, `EdsGetPropertyDesc`/`EdsGetPropertyDescEx` capability discovery, refusal-by-name (`RefusalError`), `PressShutterButton`/`TakePicture`/Bulb, EVF live view + zoom + AF point, `DriveLensEvf` + Focus Position Memory, v13.21.10 native Focus Shift/Stacking properties, multi-volume downloads with `EdsDownloadCancel`, and typed events.
 - **Phase 3 — Hardware Bring-Up (EOS R8, R10, R100 across Windows, Linux, M2 macOS):**
   - Read-only probe suite first, then controlled capture/EVF/focus tests, plus macOS ARM64 struct-size verification on the M2 MacBook Pro. Record real per-body capability matrices in `docs/VALIDATION.md`.
-- **Phase 4 — Workflows, `--json` CLI & AI-Agent Seam:**
-  - `edsdk-bridge` CLI (`--json` output, provenance fields), declarative `ToolRegistry` (`list_tools()` / `dispatch()`), and reusable capture workflows (exposure bracketing, focus stacking, intervalometer).
-- **Phase 5 — Optional Extensions:**
-  - Canon CCAPI v1.4.0 backend implementing `CameraBackend`; optional RAW Develop extension; migrating `CanonBracketTool` onto `edsdk-bridge`.
+- **Phase 4 — Workflows, `--json` CLI, Browser Studio & Optional `[imaging]` IR/Astro Suite:**
+  - `edsdk-bridge` CLI (`--json` output, provenance fields, offline `ir-prep` / `raw-to-fits`), declarative `ToolRegistry` (`list_tools()` / `dispatch()`), reusable capture workflows (exposure bracketing, focus stacking, Bulb/normal intervalometer with step hooks & manifests), zero-dependency browser studio (`edsdk-bridge web`), and lazy optional `[imaging]` IR/full-spectrum RAW prep + pure-NumPy 16-bit FITS/astro calibration.
+- **Phase 5 — Post-`v1.0.0` Extensions:**
+  - Canon CCAPI v1.4.0 backend implementing `CameraBackendProtocol`; optional RAW Develop extension; migrating `CanonBracketTool` onto `edsdk-bridge`.
