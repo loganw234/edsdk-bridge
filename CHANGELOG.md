@@ -2,7 +2,9 @@
 
 All notable changes to `edsdk-bridge` are documented here.
 
-## [Unreleased] — Working Toward `v1.0.0`
+## [1.0.0] - 2026-12-02
+
+First stable cross-platform release, live hardware verified on Windows x64, macOS Apple Silicon (`arm64`), and Linux `x86_64` across Canon EOS R8, EOS R10, and EOS R100 (No-IR).
 
 ### Added
 - **Header-verified EDSDK v13.21.10 C ABI** (`src/edsdk_bridge/abi/`): 58 standard functions, 136 error/mask constants, 198 property/command/event constants, 37 enums, 25 structs, and mechanical drift check (`tools/gen_abi.py --check`) against local Canon headers without committing proprietary files.
