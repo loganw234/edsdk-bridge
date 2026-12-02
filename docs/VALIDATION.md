@@ -318,3 +318,28 @@ python -u tools/check.py --control
   - `iso_roundtrip`: `PASS: 4000 -> 100`, `iso_restored: 4000`
   - `host_shoot`: transferred RAW+JPEG (`CR3` `13.6 MB` + `JPG` `5.7 MB`) with SHA-256 provenance and duplicate-filename protection (`IMG_0001_001.*`).
 - **Full 5-stage gate (`python -u tools/check.py --hardware --require-all`):** `VERDICT: PASS (5 passed, 0 skipped, 0 failed)` (`63` files IP-clean, `43 passed in 3.39s`, `hardware: PASS (verified 1 camera(s))`).
+
+
+---
+
+## 2026-12-02 — Live macOS Apple Silicon (`arm64`) Verification (M2 MacBook Pro, macOS 26.6.2)
+
+- **Host / SDK:** `Darwin 25.6.0` (`macOS 26.6.2`, `arm64` Apple Silicon M2 Pro), Python `3.11.16`, `EDSDK.framework/EDSDK` (`Mach-O-Fat ['x86_64/64-bit', 'arm64/64-bit']`, `sha256=d52b2f6e501bbeb5`, `missing_symbols=0`).
+- **ARM64 C ABI struct parity:** Compiled all 25 structs with Apple `clang -D__MACOS__ -framework CoreFoundation` against Canon's official macOS `EDSDKTypes.h` (`#define PRAGMA_STRUCT_ALIGN 0`) and verified 100% match with Python `ctypes.sizeof()`:
+  `ARM64 C vs Python struct comparison: checked=25 mismatches=[]`.
+- **macOS `ImageCaptureCore` / `ptpcamerad` discovery fix (`d3f1eb4`):**
+  - Verified live on both **Canon EOS R8** (`Sub1 t=0.2s -> FOUND count=1 model=Canon EOS R8 open_err=0x00000000`) and **Canon EOS R10** (`fw=1.4.0`, `***1731`).
+  - Added main-thread `CFRunLoopGetMain()` pumping inside `EdSdkActor._wait_for_event()` on `darwin`, asynchronous `ptpcamerad` discovery polling in `CameraManager.list_cameras()`, and a `240s` macOS `open()` timeout to tolerate Apple `ptpcamerad` preflighting large SD cards (7,207 photos on R8 card took ~3 min; 1,382 photos on R10 card opened much faster).
+- **Full 5-stage gate in macOS Aqua session (`tools/check.py --hardware --require-all`):**
+  - `[PASS] ip_hygiene`: 63 candidate files checked, 0 violations
+  - `[PASS] ruff`: All checks passed
+  - `[PASS] header_parity`: macOS `Header/` -> 58 funcs, 136 errors, 198 constants, 37 enums, 25 structs
+  - `[PASS] unit`: `42 passed, 1 skipped in 1.18s` (Windows-only `Win32StaPump` skipped cleanly)
+  - `[PASS] hardware`: `Canon EOS R10 fw=1.4.0 body=***1731 batt=80% shots=3499 mode=Manual exp=ISO Auto f/6.3 1/100 descs=(iso:27, av:15, tv:56) focus_shift=False card_files=1382`
+  - **`VERDICT: PASS (5 passed, 0 skipped, 0 failed)`**, `gate_rc=0`.
+- **Controlled `--mutate --shoot --struct-sizes` on macOS ARM64 (`Canon EOS R10`):**
+  - `ui_lock_and_keep_alive`: `PASS`
+  - `iso_refusal`: `PASS: refused (iso)`
+  - `evf_frame`: `valid_jpeg=True`, `151,915` B
+  - `host_shoot` (`EdsCreateFileStream` UTF-8 path on `darwin`): transferred `IMG_0001.JPG` (`7,083,743` B) + `IMG_0001.CR3` (`18,031,450` B) with SHA-256 provenance, `probe_rc=0`.
+- **Negative controls on macOS ARM64 (`tools/check.py --control`):** `CONTROLS VERDICT: PASS (4 negative controls verified red on planted faults)`.

@@ -72,13 +72,14 @@ edsdk-bridge raw-to-fits IMG_0001.CR3 --out light_0001.fits --frame-type LIGHT
 
 | Body / Platform | Windows x64 (`EDSDK.dll`) | Linux (`libEDSDK.so`) | macOS Apple Silicon (`EDSDK.framework`) |
 | :--- | :--- | :--- | :--- |
-| **Canon EOS R10** (`fw 1.4.0`) | Verified (probe, capture, Live View MJPEG, focus stack, reconnect, AF pulse) | Pending hardware run | Pending ARM64 struct-size & hardware run |
-| **Canon EOS R100 (No-IR)** (`fw 1.1.0`) | Verified (probe, `.CR3` IR prep, 16-bit RGGB FITS, astro calibration, EVF histogram) | Pending hardware run | Pending ARM64 struct-size & hardware run |
-| **Canon EOS R8** (`fw 1.4.0`) | Verified (probe, `--mutate --shoot`, `f/2.8`–`f/32`, ISO `100`–`102400`, EVF zoom/histogram) | Pending hardware run | Pending ARM64 struct-size & hardware run |
-| **Offline `FakeEdSdkLibrary` + CI** | Verified (CI) | Verified (CI) | Verified (CI) |
+| **Canon EOS R10** (`fw 1.4.0`) | Verified (probe, capture, Live View MJPEG, focus stack, reconnect, AF pulse) | Pending hardware run | Verified (M2 Pro `macOS 26.6.2`, 25/25 ARM64 structs, 5-stage gate, EVF + RAW+JPEG Host capture) |
+| **Canon EOS R100 (No-IR)** (`fw 1.1.0`) | Verified (probe, `.CR3` IR prep, 16-bit RGGB FITS, astro calibration, EVF histogram) | Pending hardware run | Pending hardware run |
+| **Canon EOS R8** (`fw 1.4.0`) | Verified (probe, `--mutate --shoot`, `f/2.8`–`f/32`, ISO `100`–`102400`, EVF zoom/histogram) | Pending hardware run | Verified discovery & `EdsOpenSession` (`0.2s` discovery; 25/25 ARM64 structs) |
+| **Offline `FakeEdSdkLibrary` + CI** | Verified (CI) | Verified (CI) | Verified (CI + local M2 Pro) |
 
 ### Practical Hardware Notes (Measured Live)
 - **Windows sibling DLL:** Keep `EdsImage.dll` in the same folder as `EDSDK.dll`; `EdSdkLoader` registers that directory automatically via `os.add_dll_directory()`.
+- **macOS `ImageCaptureCore` / `ptpcamerad`:** Run from a logged-in GUI (`Aqua`) Terminal session rather than a headless SSH `Background` session so macOS `ptpcamerad` exposes USB PTP cameras. `EdSdkActor` automatically pumps `CFRunLoopGetMain()` on the main thread during SDK calls. Note that macOS `ptpcamerad` preflights all files on an inserted SD card during `EdsOpenSession` — using an empty/smaller card (or removing the card for Host-only capture) makes session open instantaneous (`<1s` vs. minutes on a 7,000+ file card).
 - **Focus stacking in Continuous Drive Mode:** `FocusStackPlan(force_single_drive=True)` automatically switches `DriveMode` to Single Shooting (`0x0`) during the stack and restores the original mode in `finally`, preventing 2-frame bursts.
 - **Live View AF pulse:** `DoEvfAf(ON)` is a latched hold in Canon firmware (especially in Servo AF); `CameraSession.autofocus()` pulses `ON` and always releases `OFF` in `finally`.
 - **Relative Focus Slider:** Bodies such as the EOS R10 return `EDS_ERR_PROTECTION_VIOLATION` for `kEdsPropID_FocusPosition`; the studio honestly tracks relative `DriveLensEvf` step units with A/B rack-focus markers and resets to `0` after AF.
