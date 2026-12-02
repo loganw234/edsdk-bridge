@@ -298,3 +298,23 @@ python -u tools/check.py --control
 - **Live EOS R100 end-to-end Astro calibration (`lights=2`, `darks=2`):**
   - `run_intervalometer(..., write_manifest=True)` + `calibrate_astro_session()` -> `R100_ASTRO_CAL: PASS lights=2 darks=2 master_dark=48435840B preview=5980281B manifests=(session_manifest.json, session_manifest.json)`.
 - **Gates:** `VERDICT: PASS (5 passed, 0 skipped, 0 failed)` (`63` files IP-clean, `43 passed in 2.81s`), `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`, `node_check_rc=0`.
+
+
+---
+
+## 2026-12-02 — Live Canon EOS R8 + RF 100mm f/2.8L MACRO IS USM Bring-Up (Windows x64)
+
+- **Camera / Lens:** `Canon EOS R8` (fw `1.4.0`, `***2146`) + `RF100mm F2.8 L MACRO IS USM`, `AC` power, `ISO 4000`, `f/2.8`, `1/160`, `Manual`, `WB = ColorTemp (5200K)`, `DriveMode = 0x4` (7 choices), `AFMode = 0x2` (3 choices), `card_files = 7207`.
+- **Capabilities measured (0 unmapped codes across all exposure tables):**
+  - `iso`: 32 choices (`Auto`, `100`..`102400`, `unmapped=[]`)
+  - `aperture`: 22 choices (`f/2.8`..`f/32`, `unmapped=[]`)
+  - `shutter_speed`: 56 choices (`30"`..`1/16000` electronic shutter, `unmapped=[]`)
+  - `FocusShiftSetting_*` / `FocusShiftSetting (0x01000457)` / `FocusPosition (0x0100046E)` / `RegisterFocusEdge` / `DriveFocusToEdge`: return `EDS_ERR_PROPERTIES_UNAVAILABLE` / `EDS_ERR_PROTECTION_VIOLATION (0x00000009)` -> cleanly reported as `focus_shift_supported=False`.
+  - EVF metadata: `Evf_CoordinateSystem = 6000x4000`, `Evf_Histogram` active (`status=1`), `Evf_Zoom` 5× verified asynchronously across EVF frames (`133,927` B valid JPEG).
+- **Controlled `--mutate --shoot --struct-sizes` probe:**
+  - `ui_lock_and_keep_alive`: `PASS`
+  - `iso_refusal`: `PASS: refused (iso)`
+  - `evf_frame`: `valid_jpeg=True`, `133,804` B
+  - `iso_roundtrip`: `PASS: 4000 -> 100`, `iso_restored: 4000`
+  - `host_shoot`: transferred RAW+JPEG (`CR3` `13.6 MB` + `JPG` `5.7 MB`) with SHA-256 provenance and duplicate-filename protection (`IMG_0001_001.*`).
+- **Full 5-stage gate (`python -u tools/check.py --hardware --require-all`):** `VERDICT: PASS (5 passed, 0 skipped, 0 failed)` (`63` files IP-clean, `43 passed in 3.39s`, `hardware: PASS (verified 1 camera(s))`).

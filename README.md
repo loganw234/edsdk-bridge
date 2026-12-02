@@ -74,7 +74,7 @@ edsdk-bridge raw-to-fits IMG_0001.CR3 --out light_0001.fits --frame-type LIGHT
 | :--- | :--- | :--- | :--- |
 | **Canon EOS R10** (`fw 1.4.0`) | Verified (probe, capture, Live View MJPEG, focus stack, reconnect, AF pulse) | Pending hardware run | Pending ARM64 struct-size & hardware run |
 | **Canon EOS R100 (No-IR)** (`fw 1.1.0`) | Verified (probe, `.CR3` IR prep, 16-bit RGGB FITS, astro calibration, EVF histogram) | Pending hardware run | Pending ARM64 struct-size & hardware run |
-| **Canon EOS R8** | Pending hardware run (Focus Shift v13.21 probe) | Pending hardware run | Pending ARM64 struct-size & hardware run |
+| **Canon EOS R8** (`fw 1.4.0`) | Verified (probe, `--mutate --shoot`, `f/2.8`–`f/32`, ISO `100`–`102400`, EVF zoom/histogram) | Pending hardware run | Pending ARM64 struct-size & hardware run |
 | **Offline `FakeEdSdkLibrary` + CI** | Verified (CI) | Verified (CI) | Verified (CI) |
 
 ### Practical Hardware Notes (Measured Live)

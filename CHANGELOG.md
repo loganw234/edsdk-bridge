@@ -18,7 +18,7 @@ All notable changes to `edsdk-bridge` are documented here.
   - Lazy optional extras (`numpy`, `rawpy`, `Pillow`, `tifffile`) refusing loudly with install hints if absent.
   - 6 IR/full-spectrum RAW presets (`590nm_goldie`, `665nm_false_color`, `720nm_classic`, `850nm_mono`, `full_spectrum_neutral`, `astro_halpha`), raw-domain linear Bayer WB, 16-bit TIFF/JPEG/PNG export, batch prep, and real-time MJPEG IR false-color / mono / astro-stretch Live View filters.
   - Pure-NumPy 16-bit FITS writer (`write_fits_16bit`, `raw_to_fits_16bit`), EVF focus scorer + `run_focus_sweep()`, histogram-guided `find_flat_exposure()`, and median Master Bias/Dark/Flat session calibration (`calibrate_astro_session`).
-- **Verification & CI**: `FakeEdSdkLibrary` contract emulator with leak detection, 5-stage `tools/check.py` front door + 5 permanent negative controls, GitHub Actions CI across Windows/Linux/macOS (zero-dep core, `[imaging]` extra, and clean wheel/sdist install), and live hardware verification on **Canon EOS R10 (fw 1.4.0)** and **Canon EOS R100 No-IR (fw 1.1.0)** on Windows.
+- **Verification & CI**: `FakeEdSdkLibrary` contract emulator with leak detection, 5-stage `tools/check.py` front door + 5 permanent negative controls, GitHub Actions CI across Windows/Linux/macOS (zero-dep core, `[imaging]` extra, and clean wheel/sdist install), and live hardware verification on **Canon EOS R8 (fw 1.4.0 + RF 100mm f/2.8L)**, **Canon EOS R10 (fw 1.4.0)**, and **Canon EOS R100 No-IR (fw 1.1.0)** on Windows.
 
 ### Fixed
 - Typed NULL `ctypes` callback pointers (`EdsPropertyEventHandler(0)` / `EdsObjectEventHandler(0)` / `EdsStateEventHandler(0)`) during `CameraSession.close()` to prevent dangling callback thunks (`0xc000001d`) on disconnect/reconnect.
