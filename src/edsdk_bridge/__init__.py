@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from edsdk_bridge.abi import EdSdkLoader, EdsErrorCode, LoadedEdSdk, PropertyID, error_name
+from edsdk_bridge.agent import ToolRegistry, ToolSpec
 from edsdk_bridge.backend import CameraBackendProtocol, CameraSessionProtocol
 from edsdk_bridge.camera import CameraManager, CameraSession
 from edsdk_bridge.errors import (
@@ -28,11 +29,28 @@ from edsdk_bridge.models import (
     VolumeFileEntry,
 )
 from edsdk_bridge.runtime import EdSdkActor
+from edsdk_bridge.workflows import (
+    BracketPlan,
+    BracketSequenceResult,
+    BracketStep,
+    FocusStackPlan,
+    FocusStackResult,
+    IntervalPlan,
+    IntervalResult,
+    generate_ev_brackets,
+    run_bracket_sequence,
+    run_focus_stack,
+    run_intervalometer,
+    validate_bracket_plan,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "ArchitectureMismatchError",
+    "BracketPlan",
+    "BracketSequenceResult",
+    "BracketStep",
     "BridgeError",
     "CameraBackendProtocol",
     "CameraDescriptor",
@@ -49,6 +67,10 @@ __all__ = [
     "EdsErrorCode",
     "ExposureSettings",
     "FocusShiftConfig",
+    "FocusStackPlan",
+    "FocusStackResult",
+    "IntervalPlan",
+    "IntervalResult",
     "LibraryLoadError",
     "LiveViewFrame",
     "LoadedEdSdk",
@@ -56,9 +78,16 @@ __all__ = [
     "PropertyID",
     "RefusalError",
     "SessionStateError",
+    "ToolRegistry",
+    "ToolSpec",
     "UnsupportedCapabilityError",
     "VolumeFileEntry",
     "__version__",
     "check_eds_error",
     "error_name",
+    "generate_ev_brackets",
+    "run_bracket_sequence",
+    "run_focus_stack",
+    "run_intervalometer",
+    "validate_bracket_plan",
 ]

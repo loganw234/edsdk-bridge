@@ -129,3 +129,36 @@ python -u tools/check.py --control
 
 - **EOS R8** and **EOS R100 (No IR)** live probes not yet run.
 - **Linux (`libEDSDK.so`)** and **macOS Apple Silicon (`EDSDK.framework/EDSDK` + `MacOsRunLoopPump` + ARM64 struct sizes)** remain **UNVERIFIED** until run on those hosts.
+
+---
+
+## 2026-12-01 — Phase 4: Workflows, AI-Agent ToolRegistry Seam & `--json` CLI
+
+- **Host:** Windows x64 (`Python 3.12.15`, `pytest 9.1.1`, `ruff 0.11.9`) + live `Canon EOS R10` (fw `1.4.0`)
+- **Added:**
+  - `src/edsdk_bridge/workflows/` (`bracketing.py`, `focus_stack.py`, `intervalometer.py`): live `PropertyDesc` bracket preflight validation, APEX-exact EV bracket generator, provenance manifest (`capture_manifest.json`), EVF-managed focus stack with exact pulse reversal, and drift-compensated intervalometer with keep-alive and cooperative cancellation.
+  - `src/edsdk_bridge/agent/` (`registry.py`): declarative `ToolSpec` + `ToolRegistry` (`list_tools()`, `dispatch(..., allow_mutating=False)` safe-by-default hardware mutation guard).
+  - `src/edsdk_bridge/cli.py`: `edsdk-bridge` CLI (`list`, `inspect`, `capabilities`, `get`, `set`, `shoot`, `evf-frame`, `card-list`, `tools`) with `--json` and `--fake-profile`.
+  - Tests: `tests/test_workflows.py`, `tests/test_agent_and_cli.py`.
+
+### Commands and Measured Output
+
+```bash
+python -u tools/check.py --hardware --require-all
+```
+- `[PASS] ip_hygiene`: 49 candidate files checked, 0 violations
+- `[PASS] ruff`: All checks passed
+- `[PASS] header_parity`: 58 funcs, 136 errors, 198 constants, 37 enums, 25 structs
+- `[PASS] unit`: `36 passed in 1.61s`
+- `[PASS] hardware`: `Canon EOS R10 fw=1.4.0 body=***1731 batt=ac ... descs=(iso:27, av:15, tv:56) focus_shift=False card_files=1380`
+- `VERDICT: PASS (5 passed, 0 skipped, 0 failed)`, `rc=0`.
+
+```bash
+python -u tools/check.py --control
+```
+- `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`, `rc=0`.
+
+```bash
+python -m edsdk_bridge.cli --dll EDSDK/runtime_win64/EDSDK.dll --json get
+```
+- Returned `{"ok": true, "exposure": {"iso": "1600", "aperture": "4.5", "shutter_speed": "1/100", "ae_mode": "Manual", ...}}`, `rc=0`.
