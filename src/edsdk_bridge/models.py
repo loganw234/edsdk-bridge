@@ -98,6 +98,7 @@ class CameraInfo:
     available_shots: int | None
     port: str
     backend: str
+    battery_status: str = "unknown"  # "battery", "ac", "unknown"
     body_id_masked: str | None = None
     ae_mode: str | None = None
     provenance: dict[str, Any] = field(default_factory=dict)

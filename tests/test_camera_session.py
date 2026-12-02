@@ -250,3 +250,30 @@ def test_events_ui_lock_and_closed_session_refusal() -> None:
 
     assert sdk.leaked_handles() == {}
     assert sdk.double_releases == []
+
+
+def test_third_stop_vs_half_stop_shutter_and_ac_battery_decoding() -> None:
+    # R10 uses 1/3-stop shutter 0x4D ("1/6") and AC battery sentinel 0xFFFFFFFF
+    r10_ac = make_r10_profile()
+    r10_ac.battery_level = 0xFFFFFFFF
+
+    # Half-stop camera profile using 0x4C for "1/6"
+    half_stop = make_r8_profile()
+    half_stop.tv_choices = (0x4C, 0x70)
+
+    sdk = FakeEdSdkLibrary([r10_ac, half_stop])
+    with CameraManager.from_fake(sdk) as mgr:
+        with mgr.open(0) as cam_third, mgr.open(1) as cam_half:
+            info = cam_third.get_info()
+            assert info.battery_status == "ac"
+            assert info.battery_level is None
+
+            exp_third = cam_third.set_exposure(shutter_speed="1/6")
+            assert exp_third.shutter_speed == "1/6"
+            assert exp_third.shutter_speed_raw == 0x4D
+
+            exp_half = cam_half.set_exposure(shutter_speed="1/6")
+            assert exp_half.shutter_speed == "1/6"
+            assert exp_half.shutter_speed_raw == 0x4C
+
+    assert sdk.leaked_handles() == {}

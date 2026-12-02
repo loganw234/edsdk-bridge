@@ -88,11 +88,14 @@ def _stage_unit() -> StageResult:
 
 
 def _stage_hardware() -> StageResult:
-    return StageResult(
-        "hardware",
-        "SKIP",
-        "hardware probe suite arrives in Phase 3 (live EOS R8 / R10 / R100 verification)",
-    )
+    p = _run_cmd([sys.executable, str(REPO_ROOT / "tools" / "hardware_probe.py")])
+    out = (p.stdout + "\n" + p.stderr).strip()
+    last = out.splitlines()[-1] if out else f"rc={p.returncode}"
+    if p.returncode == 2:
+        return StageResult("hardware", "SKIP", last)
+    if p.returncode != 0:
+        return StageResult("hardware", "FAIL", out or f"rc={p.returncode}")
+    return StageResult("hardware", "PASS", out)
 
 
 STAGES: tuple[StageDef, ...] = (

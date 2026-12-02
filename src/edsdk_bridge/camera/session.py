@@ -23,6 +23,7 @@ from edsdk_bridge.abi.constants import (
 from edsdk_bridge.abi.enums import (
     EdsAccess,
     EdsAEMode,
+    EdsBatteryLevel2,
     EdsEvfDriveLens,
     EdsEvfOutputDevice,
     EdsFileCreateDisposition,
@@ -52,9 +53,9 @@ from edsdk_bridge.abi.tables import (
     decode_aperture,
     decode_iso,
     decode_shutter,
-    encode_aperture,
+    encode_aperture_candidates,
     encode_iso,
-    encode_shutter,
+    encode_shutter_candidates,
 )
 from edsdk_bridge.errors import (
     EdSdkError,
@@ -421,7 +422,16 @@ class CameraSession:
         self._require_open()
         model = self._try_get_string(PropertyID.ProductName) or self._descriptor.model
         firmware = self._try_get_string(PropertyID.FirmwareVersion) or "Unknown"
-        battery = self._try_get_uint32(PropertyID.BatteryLevel)
+        raw_battery = self._try_get_uint32(PropertyID.BatteryLevel)
+        if raw_battery is None or raw_battery == int(EdsBatteryLevel2.kEdsBatteryLevel2_Unknown):
+            battery: int | None = None
+            battery_status = "unknown"
+        elif raw_battery == int(EdsBatteryLevel2.kEdsBatteryLevel2_AC):
+            battery = None
+            battery_status = "ac"
+        else:
+            battery = raw_battery
+            battery_status = "battery"
         shots = self._try_get_uint32(PropertyID.AvailableShots)
         ae_raw = self._try_get_uint32(PropertyID.AEMode)
         body_id = self._try_get_string(PropertyID.BodyIDEx)
@@ -429,6 +439,7 @@ class CameraSession:
             model=model,
             firmware=firmware,
             battery_level=battery,
+            battery_status=battery_status,
             available_shots=shots,
             port=self._descriptor.port,
             backend="edsdk",
@@ -489,19 +500,24 @@ class CameraSession:
         capability: str,
         prop_id: PropertyID,
         requested: Any,
-        code: int,
+        candidate_codes: tuple[int, ...],
         decoder: Callable[[int], str | None],
         verify: bool,
     ) -> None:
         allowed_raw = self.get_property_desc(prop_id)
-        if allowed_raw and code not in allowed_raw:
-            allowed_disp = [decoder(c) or f"0x{c:02X}" for c in allowed_raw]
-            raise RefusalError(
-                f"Camera refused {capability}='{requested}': value is not in the camera's live PropertyDesc.",
-                capability=capability,
-                requested=requested,
-                allowed=allowed_disp,
-            )
+        if allowed_raw:
+            matched = next((c for c in candidate_codes if c in allowed_raw), None)
+            if matched is None:
+                allowed_disp = [decoder(c) or f"0x{c:02X}" for c in allowed_raw]
+                raise RefusalError(
+                    f"Camera refused {capability}='{requested}': value is not in the camera's live PropertyDesc.",
+                    capability=capability,
+                    requested=requested,
+                    allowed=allowed_disp,
+                )
+            code = matched
+        else:
+            code = candidate_codes[0]
         self.set_property_uint32(prop_id, code)
         if verify:
             actual = self.get_property_uint32(prop_id)
@@ -529,7 +545,7 @@ class CameraSession:
                 capability="iso",
                 prop_id=PropertyID.ISOSpeed,
                 requested=iso,
-                code=encode_iso(iso),
+                candidate_codes=(encode_iso(iso),),
                 decoder=decode_iso,
                 verify=verify,
             )
@@ -538,7 +554,7 @@ class CameraSession:
                 capability="aperture",
                 prop_id=PropertyID.Av,
                 requested=aperture,
-                code=encode_aperture(aperture),
+                candidate_codes=encode_aperture_candidates(aperture),
                 decoder=decode_aperture,
                 verify=verify,
             )
@@ -547,7 +563,7 @@ class CameraSession:
                 capability="shutter_speed",
                 prop_id=PropertyID.Tv,
                 requested=shutter_speed,
-                code=encode_shutter(shutter_speed),
+                candidate_codes=encode_shutter_candidates(shutter_speed),
                 decoder=decode_shutter,
                 verify=verify,
             )
@@ -628,8 +644,18 @@ class CameraSession:
                 self._transfer_done.clear()
         return needs_host
 
-    def _finish_host_wait(self, timeout: float) -> tuple[DownloadedFile, ...]:
+    def _finish_host_wait(
+        self,
+        timeout: float,
+        *,
+        transfer_settle_s: float | None = None,
+    ) -> tuple[DownloadedFile, ...]:
         deadline = time.monotonic() + timeout
+        settle = (
+            transfer_settle_s
+            if transfer_settle_s is not None
+            else (0.0 if self._actor._is_fake else 0.25)
+        )
         try:
             while not self._transfer_done.is_set():
                 if time.monotonic() >= deadline:
@@ -638,6 +664,22 @@ class CameraSession:
                         capability="host_transfer",
                     )
                 self._actor.pump_events(0.01)
+
+            # For RAW+JPEG dual captures on real hardware, a second DirItemRequestTransfer
+            # can arrive shortly after the first; drain until the quiet window elapses.
+            if settle > 0:
+                last_count = len(self._pending_files)
+                quiet_until = time.monotonic() + settle
+                while time.monotonic() < quiet_until and time.monotonic() < deadline:
+                    self._actor.pump_events(0.02)
+                    with self._transfer_lock:
+                        if self._pending_error is not None:
+                            break
+                        cur_count = len(self._pending_files)
+                    if cur_count != last_count:
+                        last_count = cur_count
+                        quiet_until = time.monotonic() + settle
+
             with self._transfer_lock:
                 if self._pending_error is not None:
                     raise self._pending_error

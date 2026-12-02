@@ -74,3 +74,58 @@ python -u tools/check.py --control
 
 - Real `EDSDK.dll` / `libEDSDK.so` / `EDSDK.framework/EDSDK` loading and live EOS R8 / R10 / R100 hardware bring-up are scheduled for Phase 3.
 - `MacOsRunLoopPump` and macOS ARM64 struct packing remain **UNVERIFIED** until tested on the M2 MacBook Pro.
+
+---
+
+## 2026-12-01 — Phase 3: Live Windows x64 Bring-Up on Canon EOS R10 (fw 1.4.0)
+
+- **Host:** Windows x64 (`Python 3.12.15`, `pytest 9.1.1`, `ruff 0.11.9`)
+- **Native library:** Local ignored `EDSDK/runtime_win64/EDSDK.dll` (v13.21.10, `PE x86_64/64-bit`, `sha256=2504ecdad15dbd4c...`, **58/58 symbols bound, 0 missing**) + sibling `EdsImage.dll` (`sha256=714a226306bdcda3...`).
+- **Camera:** `Canon EOS R10`, firmware `1.4.0`, masked body ID `***1731`, power `ac` (`0xFFFFFFFF`), mode `Manual` (physical dial — `AEMode` read-only).
+
+### Commands and Measured Output
+
+1. **Real-DLL offline load + Windows x64 struct sizes (camera powered off):**
+   ```bash
+   python -u tools/hardware_probe.py --allow-zero-cameras --struct-sizes
+   ```
+   - `library: PE ['x86_64/64-bit'] sha256=2504ecdad15dbd4c missing_symbols=0`
+   - 25 struct sizes on Windows x64 (`_pack_=8`): `EdsPoint=8, EdsSize=8, EdsRect=16, EdsRational=8, EdsTime=28, EdsGpsMetaData=88, EdsDeviceInfo=520, EdsVolumeInfo=280, EdsDirectoryItemInfo=288, EdsImageInfo=40, EdsSaveImageSetting=24, EdsPropertyDesc=524, EdsPropertyDescEx=16400, EdsPictureStyleDesc=32, EdsFocusPoint=32, EdsFocusInfo=33720, EdsUsersetData=44, EdsCapacity=12, EdsFramePoint=8, EdsCameraPos=16, EdsFocusShiftSet=32, EdsManualWBData=48, EdsApertureLockSetting=8, EdsMovieFileNoSet=4, EdsIStream=48`.
+   - `hardware: PASS (native EDSDK loaded, initialized, enumerated 0 cameras, and terminated cleanly)`, `rc=0`.
+
+2. **Live controlled mutating + capture probe on Canon EOS R10:**
+   ```bash
+   python -u tools/hardware_probe.py --mutate --shoot
+   ```
+   - `ui_lock_and_keep_alive`: `PASS`
+   - `iso_refusal`: `PASS: refused (iso)` (invalid ISO 137 refused before hitting camera)
+   - `evf_frame`: `valid_jpeg=true`, `120,098 bytes`, `sha256=0cf70daedae2fc92...`
+   - `iso_roundtrip`: `PASS: 1600 -> 100` (with `verify=True` readback), restored to `1600`
+   - `host_shoot` (`press_shutter_no_af`, `save_to="host"`): downloaded RAW+JPEG pair cleanly to `.scratch/hw_probe/`:
+     - `IMG_0001.JPG` (`4,658,385 bytes`, `sha256=48a4c9ed5c87710e...`)
+     - `IMG_0001.CR3` (`13,486,938 bytes`, `sha256=ebf26c5a6e00a475...`)
+   - `mutate_rc=0`.
+
+3. **Full 5-stage gate (`--hardware --require-all`) + shutter decoding verification:**
+   ```bash
+   python -u tools/check.py --hardware --require-all
+   ```
+   - `[PASS] ip_hygiene`: 40 candidate files checked, 0 violations
+   - `[PASS] ruff`: All checks passed
+   - `[PASS] header_parity`: 58 funcs, 136 errors, 198 constants, 37 enums, 25 structs
+   - `[PASS] unit`: `30 passed in 0.69s`
+   - `[PASS] hardware`: `Canon EOS R10 fw=1.4.0 body=***1731 batt=ac ... descs=(iso:27, av:15, tv:56) focus_shift=False card_files=1380`
+   - `VERDICT: PASS (5 passed, 0 skipped, 0 failed)`, `rc=0`.
+   - All 56 R10 shutter speed codes decoded with `0` unmapped `0x..` codes (`tv_count: 56 unmapped: []`).
+
+### Real Hardware Findings Fixed in This Pass
+
+1. **1/3-stop vs 1/2-stop APEX shutter codes:** Live EOS R10 returned `0x15` (`20"`), `0x1D` (`10"`), `0x45` (`0.3"`), `0x4D` (`1/6`). Added candidate-tuple encoding (`encode_shutter_candidates` / `encode_aperture_candidates`) resolved against live `PropertyDesc`.
+2. **AC battery sentinel (`0xFFFFFFFF`):** Decoded `EdsBatteryLevel2.kEdsBatteryLevel2_AC` and `Unknown` cleanly into `battery_status="ac"|"unknown"|"battery"` with `battery_level=None` on AC/Unknown.
+3. **RAW+JPEG dual transfer:** Added quiet settle window (`transfer_settle_s=0.25` on real hardware) to `CameraSession._finish_host_wait()` so both `.JPG` and `.CR3` transfers complete cleanly on a single shutter press.
+4. **R10 capability truth:** Updated `FakeEdSdkLibrary`'s `make_r10_profile()` to match measured R10 fw `1.4.0` (`focus_shift=False`, max shutter `1/16000`).
+
+### Stated Limits / Remaining Hardware Matrix
+
+- **EOS R8** and **EOS R100 (No IR)** live probes not yet run.
+- **Linux (`libEDSDK.so`)** and **macOS Apple Silicon (`EDSDK.framework/EDSDK` + `MacOsRunLoopPump` + ARM64 struct sizes)** remain **UNVERIFIED** until run on those hosts.

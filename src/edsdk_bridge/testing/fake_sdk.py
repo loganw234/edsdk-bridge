@@ -87,21 +87,22 @@ def make_r8_profile(port_name: str = "USB\\EOS_R8_0") -> FakeCameraProfile:
 
 
 def make_r10_profile(port_name: str = "USB\\EOS_R10_0") -> FakeCameraProfile:
+    # Calibrated against live Canon EOS R10 (fw 1.4.0) measurements (2026-12-01).
     return FakeCameraProfile(
         product_name="Canon EOS R10",
-        firmware_version="1.5.0",
+        firmware_version="1.4.0",
         port_name=port_name,
         body_id="FAKE-R10-0002",
         iso_choices=tuple(
             ISO_TO_CODE[k]
             for k in ("Auto", "100", "200", "400", "800", "1600", "3200", "6400", "12800", "25600", "32000")
         ),
-        av_choices=tuple(AV_TO_CODE[k] for k in ("2.8", "4.0", "5.6", "8.0", "11", "16", "22")),
+        av_choices=tuple(AV_TO_CODE[k] for k in ("4.5", "5.0", "5.6", "8.0", "11", "16", "22")),
         tv_choices=tuple(
             TV_TO_CODE[k]
-            for k in ("Bulb", "30", "15", "4", "1", "1/15", "1/60", "1/125", "1/250", "1/500", "1/1000", "1/4000")
+            for k in ("30", "20", "15", "10", "4", "1", "0.3", "1/6", "1/15", "1/60", "1/100", "1/125", "1/250", "1/500", "1/1000", "1/4000", "1/8000", "1/16000")
         ),
-        supports_focus_shift=True,
+        supports_focus_shift=False,
         supports_focus_position_memory=False,
     )
 
