@@ -145,6 +145,7 @@ class CameraSession:
         # Pending host-transfer capture state (protected by _transfer_lock)
         self._transfer_lock = threading.Lock()
         self._pending_download_dir: Path | None = None
+        self._pending_filename_prefix: str = ""
         self._pending_files: list[DownloadedFile] = []
         self._pending_error: BaseException | None = None
         self._transfer_done = threading.Event()
@@ -268,7 +269,27 @@ class CameraSession:
             check_eds_error(err, "EdsCreateFileStreamEx")
         return stream
 
-    def _download_dir_item_on_actor(self, item_ref: Any, dest_dir: Path) -> DownloadedFile:
+    def _unique_dest_path(self, dest_dir: Path, safe_name: str, prefix: str = "") -> Path:
+        base_name = f"{prefix}{safe_name}" if prefix else safe_name
+        candidate = (dest_dir / base_name).resolve()
+        if not candidate.exists():
+            return candidate
+        stem = Path(base_name).stem
+        suffix = Path(base_name).suffix
+        n = 1
+        while True:
+            alt = (dest_dir / f"{stem}_{n:03d}{suffix}").resolve()
+            if not alt.exists():
+                return alt
+            n += 1
+
+    def _download_dir_item_on_actor(
+        self,
+        item_ref: Any,
+        dest_dir: Path,
+        *,
+        filename_prefix: str = "",
+    ) -> DownloadedFile:
         raw = self._actor.raw
         info = EdsDirectoryItemInfo()
         check_eds_error(
@@ -285,7 +306,7 @@ class CameraSession:
             )
 
         dest_dir.mkdir(parents=True, exist_ok=True)
-        out_path = (dest_dir / safe_name).resolve()
+        out_path = self._unique_dest_path(dest_dir, safe_name, prefix=filename_prefix)
         stream = self._create_file_stream_on_actor(out_path)
         completed = False
         try:
@@ -304,7 +325,7 @@ class CameraSession:
             raw.EdsRelease(stream)
 
         return DownloadedFile(
-            filename=safe_name,
+            filename=out_path.name,
             path=str(out_path),
             size_bytes=out_path.stat().st_size,
             sha256=_sha256_file(out_path),
@@ -313,12 +334,15 @@ class CameraSession:
     def _handle_transfer_on_actor_thread(self, item_ref: Any) -> None:
         with self._transfer_lock:
             target_dir = self._pending_download_dir
+            prefix = self._pending_filename_prefix
         if target_dir is None:
             # Unexpected transfer with no active shoot() destination: cancel cleanly.
             self._actor.raw.EdsDownloadCancel(item_ref)
             return
         try:
-            downloaded = self._download_dir_item_on_actor(item_ref, target_dir)
+            downloaded = self._download_dir_item_on_actor(
+                item_ref, target_dir, filename_prefix=prefix
+            )
             with self._transfer_lock:
                 self._pending_files.append(downloaded)
                 self._transfer_done.set()
@@ -628,7 +652,13 @@ class CameraSession:
 
         self._actor.call(_cfg)
 
-    def _begin_host_wait(self, save_to: str, download_dir: str | Path | None) -> bool:
+    def _begin_host_wait(
+        self,
+        save_to: str,
+        download_dir: str | Path | None,
+        *,
+        filename_prefix: str = "",
+    ) -> bool:
         needs_host = save_to in ("host", "both")
         if needs_host:
             if download_dir is None:
@@ -639,6 +669,7 @@ class CameraSession:
                 )
             with self._transfer_lock:
                 self._pending_download_dir = Path(download_dir)
+                self._pending_filename_prefix = filename_prefix
                 self._pending_files = []
                 self._pending_error = None
                 self._transfer_done.clear()
@@ -687,6 +718,7 @@ class CameraSession:
         finally:
             with self._transfer_lock:
                 self._pending_download_dir = None
+                self._pending_filename_prefix = ""
 
     def shoot(
         self,
@@ -695,6 +727,7 @@ class CameraSession:
         download_dir: str | Path | None = None,
         mode: str = "press_shutter",
         timeout: float = 15.0,
+        filename_prefix: str = "",
     ) -> CaptureResult:
         """Trigger a single still capture with explicit destination and transfer completion."""
         cam = self._require_open()
@@ -709,7 +742,7 @@ class CameraSession:
             )
 
         self.configure_save_to(save_key)
-        needs_host = self._begin_host_wait(save_key, download_dir)
+        needs_host = self._begin_host_wait(save_key, download_dir, filename_prefix=filename_prefix)
 
         def _trigger() -> None:
             if mode_key == "take_picture":
@@ -1114,7 +1147,7 @@ class CameraSession:
 
     # --- Teardown ---
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 5.0) -> None:
         if not self._open:
             return
         self._open = False
@@ -1138,7 +1171,7 @@ class CameraSession:
                 finally:
                     raw.EdsRelease(cam)
 
-            self._actor.call(_teardown)
+            self._actor.call(_teardown, timeout=timeout)
 
         if self._on_close is not None:
             self._on_close(self)
@@ -1147,5 +1180,10 @@ class CameraSession:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            # Never mask the original exception when teardown fails against a wedged camera.
+            if exc_type is None:
+                raise
         return False

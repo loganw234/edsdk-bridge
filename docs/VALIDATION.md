@@ -162,3 +162,23 @@ python -u tools/check.py --control
 python -m edsdk_bridge.cli --dll EDSDK/runtime_win64/EDSDK.dll --json get
 ```
 - Returned `{"ok": true, "exposure": {"iso": "1600", "aperture": "4.5", "shutter_speed": "1/100", "ae_mode": "Manual", ...}}`, `rc=0`.
+
+---
+
+## 2026-12-01 — Live EOS R10 Focus Stack Verification (Angled Blue Ruler)
+
+- **Camera / Lens:** `Canon EOS R10` (fw `1.4.0`, `***1731`) + `RF-S18-45mm F4.5-6.3 IS STM`, `ISO 1600`, `f/4.5`, `1/100`, `Manual`, initial `DriveMode=0x4` (High-Speed Continuous), `AFMode=0x1` (Servo AF).
+- **Capabilities measured:** `DriveMode` `PropertyDesc = [0x0, 0x12, 0x4, 0x5, 0x10, 0x11, 0x7]`; `FocusPosition` (`0x0100046E`) returned `EDS_ERR_PROTECTION_VIOLATION (0x00000009)` (unsupported on R10).
+
+### Findings & Fixes Verified Live
+
+1. **Run 1 (`direction="far"`, 5 steps × 3 pulses speed 2, `DriveMode=0x4`):**
+   - Completed 5/5 steps + 12-pulse reverse reset + `post_reset/IMG_0007.JPG`, but Step 2 fired a 2-frame burst (`IMG_0002` + `IMG_0003`) due to Continuous Drive Mode (`0x4`).
+   - Visual inspection of `IMG_0001.JPG` / `IMG_0004.JPG` / `IMG_0006.JPG` vs `post_reset/IMG_0007.JPG` showed Run 1 started focused past the ruler (`far` moved toward infinity), while the 12-pulse `near` reset pulled focus onto the ruler.
+2. **Stalled `TakePicture` in Live View + Servo AF:**
+   - Switching to `mode="take_picture"` stalled waiting for AF in Servo AF; cancelling mid-command wedged USB PTP (`EDS_ERR_DEVICE_BUSY`) until power-cycle.
+   - Fixed `CameraSession.close()` / `__exit__` to use a bounded 5.0s teardown timeout and never mask an outer exception.
+3. **Run 2 after power-cycle (`direction="near"`, 5 steps × 4 pulses speed 2, `DriveMode 0x4 -> 0x0 -> 0x4`, `mode="press_shutter_no_af"`):**
+   - Captured exactly **1 RAW+JPEG pair per step** (`IMG_0001`..`IMG_0005`, 10 files) + exact 16-pulse reverse reset + `post_reset/IMG_0006.{JPG,CR3}` + clean `DriveMode -> 0x4` restore.
+   - Visual inspection confirmed the sharp plane of focus stepped progressively closer across the angled blue ruler (`IMG_0001.JPG` -> `IMG_0003.JPG` -> `IMG_0005.JPG`) and returned to the starting focus plane in `post_reset/IMG_0006.JPG`.
+   - Folded automatic `DriveMode -> 0x0` (with `finally` restore) into `FocusStackPlan(force_single_drive=True)` and added duplicate Host filename protection (`_unique_dest_path`) in `CameraSession`.

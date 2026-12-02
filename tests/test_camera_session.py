@@ -277,3 +277,27 @@ def test_third_stop_vs_half_stop_shutter_and_ac_battery_decoding() -> None:
             assert exp_half.shutter_speed_raw == 0x4C
 
     assert sdk.leaked_handles() == {}
+
+
+def test_host_capture_never_overwrites_duplicate_camera_filenames(tmp_path: Path) -> None:
+    # Real Canon cameras in SaveTo=Host mode reuse IMG_0001.JPG/IMG_0001.CR3 on every shot.
+    sdk = FakeEdSdkLibrary([make_r10_profile()])
+    orig_trigger = sdk._trigger_capture
+
+    def _same_name_trigger(cam_state: object) -> int:
+        # Reset shot_counter before each shot so FakeEdSdkLibrary always emits IMG_0001.CR3
+        sdk.camera_state(0).shot_counter = 0
+        return orig_trigger(cam_state)  # type: ignore[arg-type]
+
+    sdk._trigger_capture = _same_name_trigger  # type: ignore[method-assign]
+
+    with CameraManager.from_fake(sdk) as mgr, mgr.open(0) as cam:
+        paths = [
+            Path(cam.shoot(save_to="host", download_dir=tmp_path).files[0].path)
+            for _ in range(3)
+        ]
+
+    assert len({p.name for p in paths}) == 3
+    assert [p.name for p in paths] == ["IMG_0001.CR3", "IMG_0001_001.CR3", "IMG_0001_002.CR3"]
+    assert all(p.is_file() for p in paths)
+    assert sdk.leaked_handles() == {}

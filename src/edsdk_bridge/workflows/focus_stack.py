@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from edsdk_bridge.abi.constants import PropertyID
 from edsdk_bridge.backend import CameraSessionProtocol
-from edsdk_bridge.errors import RefusalError
+from edsdk_bridge.errors import EdSdkError, RefusalError
 from edsdk_bridge.models import CaptureResult, utc_now_iso
 
 
@@ -21,7 +22,9 @@ class FocusStackPlan:
     speed: int = 2
     pulses_per_step: int = 1
     settle_s: float = 0.0
+    evf_warmup_s: float = 0.0
     reset_focus: bool = True
+    force_single_drive: bool = True
     save_to: str = "host"
     download_dir: str | Path | None = None
     mode: str = "press_shutter_no_af"
@@ -94,8 +97,25 @@ def run_focus_stack(
     focus_reset = False
     reverse_dir = "near" if dir_key == "far" else "far"
 
+    # If the camera is in a continuous drive mode (e.g., EOS R10 DriveMode=0x4),
+    # PressShutterButton can fire a 2-frame burst per step. Temporarily switch to
+    # Single Shooting (0x0) when exposed by PropertyDesc and restore in finally.
+    orig_drive_mode: int | None = None
+    if plan.force_single_drive and hasattr(session, "get_property_uint32"):
+        try:
+            cur_drive = session.get_property_uint32(PropertyID.DriveMode)  # type: ignore[attr-defined]
+            if cur_drive != 0x0:
+                allowed_drives = session.get_property_desc(PropertyID.DriveMode)  # type: ignore[attr-defined]
+                if 0x0 in allowed_drives:
+                    session.set_property_uint32(PropertyID.DriveMode, 0x0)  # type: ignore[attr-defined]
+                    orig_drive_mode = cur_drive
+        except EdSdkError:
+            pass
+
     session.start_live_view("pc")
     try:
+        if plan.evf_warmup_s > 0:
+            time.sleep(plan.evf_warmup_s)
         for idx in range(plan.steps):
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -111,6 +131,8 @@ def run_focus_stack(
                 on_progress(idx + 1, plan.steps)
 
             if idx < plan.steps - 1:
+                if plan.settle_s > 0:
+                    time.sleep(plan.settle_s)
                 session.drive_focus(
                     dir_key,
                     speed=plan.speed,
@@ -123,6 +145,8 @@ def run_focus_stack(
     finally:
         try:
             if plan.reset_focus and pulses_moved > 0 and session.is_open:
+                if plan.settle_s > 0:
+                    time.sleep(plan.settle_s)
                 session.drive_focus(
                     reverse_dir,
                     speed=plan.speed,
@@ -136,6 +160,11 @@ def run_focus_stack(
                     session.stop_live_view()
                 except Exception:
                     pass
+                if orig_drive_mode is not None:
+                    try:
+                        session.set_property_uint32(PropertyID.DriveMode, orig_drive_mode)  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
 
     return FocusStackResult(
         camera_model=info.model,
