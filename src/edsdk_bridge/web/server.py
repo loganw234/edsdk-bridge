@@ -123,6 +123,8 @@ class BridgeWebController:
                 pass
 
     def _on_camera_event(self, event: CameraEvent) -> None:
+        if event.kind == "state" and event.name == "Shutdown":
+            self._live_view_active = False
         self._emit_event({"type": "camera_event", "event": event.to_dict()})
 
     def subscribe_sse(self) -> tuple[queue.Queue[dict[str, Any]], list[dict[str, Any]]]:
@@ -211,6 +213,8 @@ class BridgeWebController:
     def disconnect(self) -> dict[str, Any]:
         with self._lock:
             self._require_no_active_job()
+            was_live = self._live_view_active
+            self._live_view_active = False
             if self._unsub_events is not None:
                 try:
                     self._unsub_events()
@@ -218,14 +222,15 @@ class BridgeWebController:
                     pass
                 self._unsub_events = None
             if self._session is not None:
-                if self._live_view_active:
+                if was_live:
                     try:
                         self._session.stop_live_view()
                     except Exception:
                         pass
-                    self._live_view_active = False
-                self._session.close()
-                self._session = None
+                try:
+                    self._session.close()
+                finally:
+                    self._session = None
         self._emit_event({"type": "status", "connected": False})
         return {"connected": False}
 
@@ -269,9 +274,9 @@ class BridgeWebController:
     def stop_live_view(self) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
-        cam.stop_live_view()
         with self._lock:
             self._live_view_active = False
+        cam.stop_live_view()
         return {"live_view_active": False}
 
     def grab_evf_jpeg(self, *, retries: int = 8) -> bytes:
@@ -623,20 +628,26 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
 
     def _send_bytes(self, data: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")

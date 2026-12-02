@@ -226,3 +226,18 @@ python -u tools/check.py --control
   - `GET /api/card/files` -> `card_files_count=1380`
   - `GET /api/tools` -> `agent_tools=9`
   - `POST /api/cameras/disconnect` -> `connected=False`, clean shutdown (`WEB_R10_SMOKE: PASS`, `rc=0`).
+
+
+---
+
+## 2026-12-01 — Disconnect / Reconnect Dangling Callback Fix (`0xc000001d`)
+
+- **Symptom reported on live EOS R10:** After connecting and disconnecting in the browser studio, subsequent reconnect attempts failed with `OSError: [WinError -1073741795] Windows Error 0xc000001d` in `EdsOpenSession`, followed by `access violation reading 0xFFFFFFFFFFFFFFFF` in `EdsRelease` / `EdsGetChildAtIndex` and actor timeouts.
+- **Root causes identified:**
+  1. `CameraSession.close()` passed raw `None` for the callback argument to `EdsSetPropertyEventHandler` / `EdsSetObjectEventHandler` / `EdsSetCameraStateEventHandler`. Python `ctypes` `WINFUNCTYPE` rejects `None` (`TypeError: expected WinFunctionType instance instead of NoneType`), which was swallowed by `except Exception: pass`; `close()` then unpinned and GC'd the Python callback thunks while `EDSDK.dll` still held live pointers to them, causing a jump into freed memory on reconnect.
+  2. `CameraSession.capture_evf_frame()` checked `self._require_open()` before queuing onto the actor thread rather than inside the actor closure, allowing an active MJPEG stream thread to race with `disconnect()`.
+- **Fix applied:**
+  - `src/edsdk_bridge/camera/session.py`: pass typed NULL callbacks (`EdsPropertyEventHandler(0)`, `EdsObjectEventHandler(0)`, `EdsStateEventHandler(0)`) on native SDKs, drain `EdsGetEvent()` before `EdsCloseSession`/`EdsRelease`, only unpin callbacks once unregistration succeeds, and re-verify `self._require_open()` inside `_grab()` on the actor thread.
+  - `src/edsdk_bridge/web/server.py`: clear `_live_view_active = False` before calling `stop_live_view()` / `close()` and on `StateEvent.Shutdown`; cleanly ignore aborted client socket writes.
+  - `tests/test_camera_session.py`: added `test_null_event_handler_ctypes_abi_and_reconnect_cycles`.
+- **Live EOS R10 verification:** 3 consecutive `scan -> connect -> start_live_view -> evf_frame -> disconnect` cycles (cycle 1 disconnecting while Live View was still active): `cycle=1..3 PASS` (`121432` B, `121856` B, `121522` B), `post_3_cycles_scan_cameras=1`, `RECONNECT_STRESS: PASS`.

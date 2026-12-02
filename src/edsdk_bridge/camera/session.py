@@ -850,9 +850,10 @@ class CameraSession:
                     pass
 
     def capture_evf_frame(self) -> LiveViewFrame:
-        cam = self._require_open()
+        self._require_open()
 
         def _grab() -> bytes:
+            cam = self._require_open()
             raw = self._actor.raw
             stream = EdsStreamRef()
             evf_img = EdsEvfImageRef()
@@ -1155,21 +1156,36 @@ class CameraSession:
         self._camera_ref = None
 
         if cam is not None and self._actor.is_running:
+            null_prop: Any = None if self._actor._is_fake else EdsPropertyEventHandler(0)
+            null_obj: Any = None if self._actor._is_fake else EdsObjectEventHandler(0)
+            null_state: Any = None if self._actor._is_fake else EdsStateEventHandler(0)
+
             def _teardown() -> None:
                 raw = self._actor.raw
+                unregistered_all = True
+                for fn, event_all, null_cb in (
+                    (raw.EdsSetPropertyEventHandler, int(PropertyEvent.All), null_prop),
+                    (raw.EdsSetObjectEventHandler, int(ObjectEvent.All), null_obj),
+                    (raw.EdsSetCameraStateEventHandler, int(StateEvent.All), null_state),
+                ):
+                    err = fn(cam, event_all, null_cb, None)
+                    if int(err) != int(EdsErrorCode.EDS_ERR_OK):
+                        unregistered_all = False
+                # Drain any queued SDK messages before releasing the handle or unpinning thunks.
                 try:
-                    raw.EdsSetPropertyEventHandler(cam, int(PropertyEvent.All), None, None)
-                    raw.EdsSetObjectEventHandler(cam, int(ObjectEvent.All), None, None)
-                    raw.EdsSetCameraStateEventHandler(cam, int(StateEvent.All), None, None)
+                    self._actor._pump_events_on_actor_thread()
                 except Exception:
                     pass
-                self._actor.pin_callback(f"{self._key_prefix}_prop", None)
-                self._actor.pin_callback(f"{self._key_prefix}_obj", None)
-                self._actor.pin_callback(f"{self._key_prefix}_state", None)
                 try:
                     raw.EdsCloseSession(cam)
                 finally:
                     raw.EdsRelease(cam)
+                # Only unpin ctypes callback thunks once EDSDK accepted NULL unregistration.
+                # Keeping thunks pinned on error prevents dangling-pointer jumps on reconnect.
+                if unregistered_all:
+                    self._actor.pin_callback(f"{self._key_prefix}_prop", None)
+                    self._actor.pin_callback(f"{self._key_prefix}_obj", None)
+                    self._actor.pin_callback(f"{self._key_prefix}_state", None)
 
             self._actor.call(_teardown, timeout=timeout)
 

@@ -301,3 +301,45 @@ def test_host_capture_never_overwrites_duplicate_camera_filenames(tmp_path: Path
     assert [p.name for p in paths] == ["IMG_0001.CR3", "IMG_0001_001.CR3", "IMG_0001_002.CR3"]
     assert all(p.is_file() for p in paths)
     assert sdk.leaked_handles() == {}
+
+
+def test_null_event_handler_ctypes_abi_and_reconnect_cycles() -> None:
+    import ctypes
+
+    from edsdk_bridge.abi.functions import FUNCTION_MAP
+    from edsdk_bridge.abi.structs import (
+        EdsObjectEventHandler,
+        EdsPropertyEventHandler,
+        EdsStateEventHandler,
+    )
+
+    # Verify NULL ctypes callbacks match the real C ABI argtypes (raw None raises TypeError
+    # on WINFUNCTYPE/CFUNCTYPE and would leave dangling pointers inside EDSDK.dll).
+    for fn_name, cb_cls in (
+        ("EdsSetPropertyEventHandler", EdsPropertyEventHandler),
+        ("EdsSetObjectEventHandler", EdsObjectEventHandler),
+        ("EdsSetCameraStateEventHandler", EdsStateEventHandler),
+    ):
+        argtype = FUNCTION_MAP[fn_name].argtypes[2]
+        null_cb = cb_cls(0)
+        assert argtype.from_param(null_cb) is not None
+        assert ctypes.cast(null_cb, ctypes.c_void_p).value is None
+
+    # Verify repeated open -> live_view -> close -> list_cameras -> open cycles stay clean.
+    sdk = FakeEdSdkLibrary([make_r10_profile()])
+    with CameraManager.from_fake(sdk) as mgr:
+        for _ in range(3):
+            cams = mgr.list_cameras()
+            assert len(cams) == 1
+            cam = mgr.open(0)
+            cam.start_live_view("pc")
+            frame = cam.capture_evf_frame()
+            assert frame.size_bytes > 0
+            cam.close()
+            assert sdk.camera_state(0).property_handler is None
+            assert sdk.camera_state(0).object_handler is None
+            assert sdk.camera_state(0).state_handler is None
+            assert mgr.actor._pinned_callbacks == {}
+
+    assert sdk.leaked_handles() == {}
+    assert sdk.double_releases == []
