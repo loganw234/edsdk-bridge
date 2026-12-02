@@ -30,6 +30,17 @@ from edsdk_bridge.abi.errors import EdsErrorCode
 from edsdk_bridge.agent import ToolRegistry
 from edsdk_bridge.camera import CameraManager, CameraSession
 from edsdk_bridge.errors import BridgeError, EdSdkError, RefusalError
+from edsdk_bridge.imaging import (
+    IR_PRESETS,
+    batch_prep_ir_folder,
+    calibrate_astro_session,
+    find_flat_exposure,
+    imaging_status,
+    prep_ir_raw,
+    run_focus_sweep,
+    score_evf_focus,
+    transform_evf_ir_jpeg,
+)
 from edsdk_bridge.models import CameraEvent, DownloadedFile, utc_now_iso
 from edsdk_bridge.workflows import (
     BracketPlan,
@@ -93,6 +104,8 @@ class BridgeWebController:
         self._unsub_events: Any = None
         self._live_view_active = False
         self._live_view_output = "pc"
+        self._live_view_preview_mode = "none"
+        self._live_view_zoom = 1
         self._recent_captures: list[dict[str, Any]] = []
         self._capture_index: dict[str, Path] = {}
 
@@ -290,9 +303,13 @@ class BridgeWebController:
                 "connected": connected,
                 "live_view_active": self._live_view_active,
                 "live_view_output": self._live_view_output,
+                "live_view_preview_mode": self._live_view_preview_mode,
+                "live_view_zoom": self._live_view_zoom,
                 "capture_root": str(self._capture_root),
                 "snapshot": snap,
                 "focus": self._focus_state_dict(),
+                "imaging": imaging_status(),
+                "ir_presets": [p.to_dict() for p in IR_PRESETS.values()],
                 "active_job": job,
                 "recent_captures": list(self._recent_captures[:24]),
             }
@@ -337,7 +354,14 @@ class BridgeWebController:
         last_err: Exception | None = None
         for _ in range(max(1, retries)):
             try:
-                return cam.capture_evf_frame().jpeg_bytes
+                jpeg = cam.capture_evf_frame().jpeg_bytes
+                mode = self._live_view_preview_mode
+                if mode and mode != "none":
+                    try:
+                        jpeg = transform_evf_ir_jpeg(jpeg, mode=mode)
+                    except RefusalError:
+                        self._live_view_preview_mode = "none"
+                return jpeg
             except EdSdkError as exc:
                 if exc.code in (
                     int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY),
@@ -506,6 +530,222 @@ class BridgeWebController:
         files = cam.download_card_files(out_dir, max_files=max_files, newest_first=True)
         self._record_files(files)
         return {"count": len(files), "files": [f.to_dict() for f in files]}
+
+    # --- Live View Zoom, Metrics, IR Prep & Astro Sequences ---
+
+    def set_live_view_zoom(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        zoom = int(body.get("zoom", 1))
+        cam.set_evf_zoom(zoom)
+        with self._lock:
+            self._live_view_zoom = zoom
+        return {"zoom": zoom}
+
+    def set_live_view_preview_mode(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = str(body.get("mode", "none")).lower().strip()
+        if mode != "none":
+            if mode not in ("ir_false_color", "ir_mono", "astro_stretch"):
+                raise RefusalError(
+                    f"Unsupported preview mode '{mode}'.",
+                    capability="evf_preview_mode",
+                    requested=mode,
+                    allowed=["none", "ir_false_color", "ir_mono", "astro_stretch"],
+                )
+            st = imaging_status()
+            if not st["live_preview_ready"]:
+                raise RefusalError(
+                    f"Live View IR/Astro preview requires numpy + Pillow. Install with: {st['install_hint']}",
+                    capability="optional_dependency:imaging",
+                )
+        with self._lock:
+            self._live_view_preview_mode = mode
+        return {"live_view_preview_mode": mode}
+
+    def live_view_metrics(self) -> dict[str, Any]:
+        cam = self._require_session()
+        if not self._live_view_active:
+            raise RefusalError(
+                "Live View is not active. Start Live View first to measure focus/histogram.",
+                capability="evf_live_view",
+            )
+        frame = cam.capture_evf_frame(include_histogram=True)
+        out: dict[str, Any] = {
+            "zoom": frame.zoom,
+            "coordinate_system": list(frame.coordinate_system) if frame.coordinate_system else None,
+            "histogram": frame.histogram.to_dict() if frame.histogram is not None else None,
+            "focus_score": None,
+        }
+        if imaging_status()["live_preview_ready"]:
+            out["focus_score"] = score_evf_focus(frame.jpeg_bytes).to_dict()
+        return out
+
+    def _record_local_file(self, path: Path) -> None:
+        import hashlib
+
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        self._record_files(
+            [DownloadedFile(filename=path.name, path=str(path), size_bytes=path.stat().st_size, sha256=h.hexdigest())]
+        )
+
+    def ir_shoot_and_prep(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Shoot a RAW frame to Host and immediately run IR RAW prep + preview."""
+        self._require_no_active_job()
+        cam = self._require_session()
+        preset = str(body.get("preset", "720nm_classic"))
+        output_format = str(body.get("output_format", "tiff16"))
+        subdir = str(body.get("subdir", "ir_prep"))
+        out_dir = self._resolve_capture_subdir(subdir)
+        res = cam.shoot(
+            save_to="host",
+            download_dir=out_dir,
+            mode=str(body.get("mode", "press_shutter_no_af")),
+        )
+        self._record_files(res.files)
+        raw_files = [Path(f.path) for f in res.files if Path(f.path).suffix.lower() in (".cr3", ".cr2", ".dng")]
+        if not raw_files:
+            raise RefusalError(
+                "Camera did not transfer a .CR3/.CR2 RAW file (check camera Image Quality includes RAW).",
+                capability="ir_raw_file",
+            )
+        src_raw = raw_files[0]
+        ext_map = {"tiff16": ".tif", "jpeg": ".jpg", "png": ".png"}
+        out_file = out_dir / f"{src_raw.stem}_{preset}{ext_map.get(output_format, '.tif')}"
+        prep_res = prep_ir_raw(src_raw, out_file, preset=preset, output_format=output_format)
+        self._record_local_file(Path(prep_res.output_path))
+        preview_res = None
+        if output_format == "tiff16":
+            prev_file = out_dir / f"{src_raw.stem}_{preset}_preview.jpg"
+            preview_res = prep_ir_raw(src_raw, prev_file, preset=preset, output_format="jpeg")
+            self._record_local_file(Path(preview_res.output_path))
+        self._emit_event({"type": "capture", "capture": res.to_dict()})
+        return {
+            "capture": res.to_dict(),
+            "prep": prep_res.to_dict(),
+            "preview": preview_res.to_dict() if preview_res else None,
+            "recent_captures": list(self._recent_captures[:24]),
+        }
+
+    def ir_batch_prep(self, body: dict[str, Any]) -> dict[str, Any]:
+        in_dir = self._resolve_capture_subdir(str(body.get("input_subdir", "single")))
+        out_dir = self._resolve_capture_subdir(str(body.get("output_subdir", "ir_prepped")))
+        preset = str(body.get("preset", "720nm_classic"))
+        output_format = str(body.get("output_format", "tiff16"))
+        results = batch_prep_ir_folder(in_dir, out_dir, preset=preset, output_format=output_format)
+        for r in results:
+            self._record_local_file(Path(r.output_path))
+        return {
+            "count": len(results),
+            "results": [r.to_dict() for r in results],
+            "recent_captures": list(self._recent_captures[:24]),
+        }
+
+    def start_focus_sweep_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        if not self._live_view_active:
+            raise RefusalError("Start Live View before running an automated focus sweep.", capability="evf_live_view")
+        steps = int(body.get("steps", 9))
+        direction = str(body.get("direction", "far"))
+        speed = int(body.get("speed", 2))
+        pulses = int(body.get("pulses_per_step", 2))
+        settle_s = float(body.get("settle_s", 0.25))
+
+        def _run(job: _JobState) -> dict[str, Any]:
+            def _prog(cur: int, tot: int, pt: Any) -> None:
+                job.current = cur
+                job.total = tot
+                job.detail = f"Step {cur}/{tot}: sharpness={pt.score.tenengrad}"
+                self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+            res = run_focus_sweep(
+                cam,
+                steps=steps,
+                direction=direction,
+                speed=speed,
+                pulses_per_step=pulses,
+                settle_s=settle_s,
+                on_progress=_prog,
+                cancel_event=job.cancel_event,
+            )
+            return res.to_dict()
+
+        return self._launch_job("focus_sweep", steps, _run)
+
+    def find_flat_exposure_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        if not self._live_view_active:
+            raise RefusalError("Start Live View before running Auto Flat Exposure.", capability="evf_live_view")
+        target_pct = float(body.get("target_median_pct", 45.0))
+        tol_pct = float(body.get("tolerance_pct", 6.0))
+        res = find_flat_exposure(cam, target_median_pct=target_pct, tolerance_pct=tol_pct)
+        return {"flat_exposure": res.to_dict()}
+
+    def start_astro_sequence_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        session_name = str(body.get("session_name", "session_1")).strip() or "session_1"
+        frame_type = str(body.get("frame_type", "lights")).lower().strip()
+        if frame_type not in ("lights", "darks", "flats", "biases"):
+            raise RefusalError(
+                f"frame_type must be lights, darks, flats, or biases (got '{frame_type}').",
+                capability="astro_frame_type",
+                requested=frame_type,
+                allowed=["lights", "darks", "flats", "biases"],
+            )
+        frames = int(body.get("frames", 5))
+        interval_s = float(body.get("interval_s", 1.0))
+        raw_bulb = body.get("bulb_duration_s")
+        bulb_s = float(raw_bulb) if raw_bulb not in (None, "", 0, "0") else None
+        out_dir = self._resolve_capture_subdir(f"astro/{session_name}/{frame_type}")
+        plan = IntervalPlan(
+            frames=frames,
+            interval_s=interval_s,
+            save_to="host",
+            download_dir=out_dir,
+            mode=str(body.get("mode", "press_shutter_no_af")),
+            bulb_duration_s=bulb_s,
+            frame_type=frame_type,
+            filename_prefix=f"{frame_type[:-1]}_",
+            write_manifest=True,
+        )
+
+        def _run(job: _JobState) -> dict[str, Any]:
+            def _prog(cur: int, tot: int) -> None:
+                job.current = cur
+                job.total = tot
+                job.detail = f"Astro {frame_type}: frame {cur}/{tot}"
+                self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+            res = run_intervalometer(cam, plan, on_progress=_prog, cancel_event=job.cancel_event)
+            for cap in res.captures:
+                self._record_files(cap.files)
+            return res.to_dict()
+
+        return self._launch_job(f"astro_{frame_type}", frames, _run)
+
+    def astro_calibrate_session(self, body: dict[str, Any]) -> dict[str, Any]:
+        session_name = str(body.get("session_name", "session_1")).strip() or "session_1"
+        base_dir = self._resolve_capture_subdir(f"astro/{session_name}")
+        lights_dir = base_dir / "lights"
+        darks_dir = base_dir / "darks" if (base_dir / "darks").is_dir() else None
+        flats_dir = base_dir / "flats" if (base_dir / "flats").is_dir() else None
+        biases_dir = base_dir / "biases" if (base_dir / "biases").is_dir() else None
+        out_dir = base_dir / "calibrated"
+        model = self._session.descriptor.model if self._session is not None else "Canon EOS"
+        res = calibrate_astro_session(
+            lights_dir,
+            out_dir,
+            darks_dir=darks_dir,
+            flats_dir=flats_dir,
+            biases_dir=biases_dir,
+            camera_model=model,
+        )
+        if res.preview_path:
+            self._record_local_file(Path(res.preview_path))
+        return {"calibration": res.to_dict(), "recent_captures": list(self._recent_captures[:24])}
 
     # --- Workflows (Async Background Jobs with Cooperative Cancel) ---
 
@@ -846,6 +1086,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_call(ctrl.get_job_status)
         elif path == "/api/tools":
             self._handle_api_call(ctrl.list_tools)
+        elif path == "/api/liveview/metrics":
+            self._handle_api_call(ctrl.live_view_metrics)
         elif path == "/api/liveview/frame":
             try:
                 jpeg = ctrl.grab_evf_jpeg()
@@ -884,6 +1126,22 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/liveview/stop":
             self._handle_api_call(ctrl.stop_live_view)
+        elif path == "/api/liveview/zoom":
+            self._handle_api_call(lambda: ctrl.set_live_view_zoom(self._read_json_body()))
+        elif path == "/api/liveview/preview-mode":
+            self._handle_api_call(lambda: ctrl.set_live_view_preview_mode(self._read_json_body()))
+        elif path == "/api/imaging/ir/shoot-prep":
+            self._handle_api_call(lambda: ctrl.ir_shoot_and_prep(self._read_json_body()))
+        elif path == "/api/imaging/ir/batch":
+            self._handle_api_call(lambda: ctrl.ir_batch_prep(self._read_json_body()))
+        elif path == "/api/imaging/focus-sweep":
+            self._handle_api_call(lambda: ctrl.start_focus_sweep_job(self._read_json_body()))
+        elif path == "/api/imaging/astro/find-flat":
+            self._handle_api_call(lambda: ctrl.find_flat_exposure_action(self._read_json_body()))
+        elif path == "/api/imaging/astro/sequence":
+            self._handle_api_call(lambda: ctrl.start_astro_sequence_job(self._read_json_body()))
+        elif path == "/api/imaging/astro/calibrate":
+            self._handle_api_call(lambda: ctrl.astro_calibrate_session(self._read_json_body()))
         elif path == "/api/focus/drive":
             self._handle_api_call(lambda: ctrl.drive_focus(self._read_json_body()))
         elif path == "/api/focus/seek":

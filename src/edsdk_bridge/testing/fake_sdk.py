@@ -168,6 +168,8 @@ class _CameraState:
             int(PropertyID.Evf_OutputDevice): int(EdsEvfOutputDevice.kEdsEvfOutputDevice_TFT),
             int(PropertyID.Evf_Mode): 1,
             int(PropertyID.Evf_Zoom): 1,
+            int(PropertyID.WhiteBalance): 0,
+            int(PropertyID.ColorTemperature): 5200,
         }
         if self.profile.supports_focus_shift:
             self.properties[int(PropertyID.FocusShiftSetting_FocusShiftFunction)] = 0
@@ -181,6 +183,8 @@ class _CameraState:
             int(PropertyID.ISOSpeed): self.profile.iso_choices,
             int(PropertyID.Av): self.profile.av_choices,
             int(PropertyID.Tv): self.profile.tv_choices,
+            int(PropertyID.WhiteBalance): (0, 1, 2, 3, 4, 6, 8, 9),
+            int(PropertyID.ColorTemperature): tuple(range(2500, 10100, 100)),
             int(PropertyID.AEMode): (
                 int(EdsAEMode.kEdsAEMode_Program),
                 int(EdsAEMode.kEdsAEMode_Tv),
@@ -431,7 +435,32 @@ class FakeEdSdkLibrary:
             return err
         rec = self._get_handle(inRef, "camera")
         if rec is None:
-            return int(EdsErrorCode.EDS_ERR_INVALID_HANDLE)
+            evf_rec = self._get_handle(inRef, "evf_image")
+            if evf_rec is None:
+                return int(EdsErrorCode.EDS_ERR_INVALID_HANDLE)
+            evf_meta: dict[str, Any] = evf_rec.payload[1]
+            pid = int(inPropertyID)
+            target = _deref(outPropertyData)
+            if pid == int(PropertyID.Evf_Zoom):
+                target.value = int(evf_meta.get("zoom", 1))
+                return int(EdsErrorCode.EDS_ERR_OK)
+            if pid == int(PropertyID.Evf_CoordinateSystem):
+                target.width = 6000
+                target.height = 4000
+                return int(EdsErrorCode.EDS_ERR_OK)
+            if pid == int(PropertyID.Evf_HistogramStatus):
+                target.value = 1
+                return int(EdsErrorCode.EDS_ERR_OK)
+            if pid in (
+                int(PropertyID.Evf_HistogramY),
+                int(PropertyID.Evf_HistogramR),
+                int(PropertyID.Evf_HistogramG),
+                int(PropertyID.Evf_HistogramB),
+            ):
+                for idx in range(256):
+                    target[idx] = 100 if 100 <= idx <= 120 else 1
+                return int(EdsErrorCode.EDS_ERR_OK)
+            return int(EdsErrorCode.EDS_ERR_PROPERTIES_UNAVAILABLE)
         cam: _CameraState = rec.payload
         pid = int(inPropertyID)
         if pid not in cam.properties:
@@ -728,7 +757,7 @@ class FakeEdSdkLibrary:
         rec = self._get_handle(inStreamRef, "stream")
         if rec is None:
             return int(EdsErrorCode.EDS_ERR_INVALID_HANDLE)
-        hid = self._alloc_handle("evf_image", rec.payload)
+        hid = self._alloc_handle("evf_image", (rec.payload, {"zoom": 1}))
         _deref(outEvfImageRef).value = hid
         return int(EdsErrorCode.EDS_ERR_OK)
 
@@ -741,7 +770,8 @@ class FakeEdSdkLibrary:
         evf = cam.properties.get(int(PropertyID.Evf_OutputDevice), 0)
         if (evf & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
             return int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY)
-        st: _StreamState = erec.payload
+        st, evf_meta = erec.payload
+        evf_meta["zoom"] = int(cam.properties.get(int(PropertyID.Evf_Zoom), 1))
         # Minimal valid JPEG SOI..EOI marker bytes for offline EVF tests
         st.buffer[:] = b"\xff\xd8\xff\xe0FAKE-EVF-JPEG\xff\xd9"
         return int(EdsErrorCode.EDS_ERR_OK)

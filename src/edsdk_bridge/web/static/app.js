@@ -51,11 +51,15 @@ function setControlsEnabled(enabled) {
     "exp-iso", "exp-av", "exp-tv", "btn-apply-exp",
     "btn-shoot", "btn-bulb", "btn-brk-gen", "btn-brk-validate", "btn-brk-run",
     "btn-fs-run", "btn-int-run", "btn-card-list", "btn-card-dl",
+    "btn-ir-shoot-prep", "btn-astro-seq",
   ];
   for (const id of ids) $(id).disabled = !enabled;
   const lvReady = enabled && state.liveView;
   $("btn-lv-stop").disabled = !lvReady;
   $("btn-af").disabled = !lvReady;
+  $("btn-lv-metrics").disabled = !lvReady;
+  $("btn-focus-sweep").disabled = !lvReady;
+  $("btn-find-flat").disabled = !lvReady;
   $("focus-slider").disabled = !lvReady;
   $("btn-focus-zero").disabled = !lvReady;
   $("btn-focus-set-a").disabled = !lvReady;
@@ -64,6 +68,7 @@ function setControlsEnabled(enabled) {
   $("btn-focus-go-b").disabled = !lvReady || state.focus.mark_b === null;
   $("btn-focus-clear").disabled = !lvReady || (state.focus.mark_a === null && state.focus.mark_b === null);
   document.querySelectorAll(".focus-btn").forEach((b) => { b.disabled = !lvReady; });
+  document.querySelectorAll(".zoom-btn").forEach((b) => { b.disabled = !lvReady; });
 }
 
 function renderFocus(focus) {
@@ -203,6 +208,16 @@ function applyStatus(data) {
   renderGallery(data.recent_captures || []);
   renderJob(data.active_job);
   if (data.focus) renderFocus(data.focus);
+  if (data.live_view_preview_mode) {
+    $("lv-preview-mode").value = data.live_view_preview_mode;
+  }
+  if (data.imaging) {
+    const ready = data.imaging.imaging_ready;
+    $("imaging-badge").textContent = ready ? "[imaging] Ready" : "[imaging] Missing";
+    $("imaging-hint").textContent = ready
+      ? "Optional [imaging] ready (numpy, rawpy, Pillow, tifffile). Raw-domain WB bypasses Canon's in-camera IR WB limit."
+      : `Install optional imaging extras to enable RAW IR/Astro prep: ${data.imaging.install_hint}`;
+  }
   setControlsEnabled(state.connected);
 }
 
@@ -560,6 +575,126 @@ function bindEvents() {
   });
 
   $("btn-load-tools").addEventListener("click", loadTools);
+
+  $("lv-preview-mode").addEventListener("change", async (e) => {
+    try {
+      await api("POST", "/api/liveview/preview-mode", { mode: e.target.value });
+      showAlert(`Live View preview filter: ${e.target.value}`, true);
+    } catch (err) {
+      e.target.value = "none";
+      showAlert(err.message);
+    }
+  });
+
+  document.querySelectorAll(".zoom-btn").forEach((b) => {
+    b.addEventListener("click", async () => {
+      try {
+        const z = Number(b.dataset.zoom);
+        await api("POST", "/api/liveview/zoom", { zoom: z });
+        showAlert(`Live View zoom set to ${z}x`, true);
+      } catch (err) { showAlert(err.message); }
+    });
+  });
+
+  $("btn-lv-metrics").addEventListener("click", async () => {
+    try {
+      const m = await api("GET", "/api/liveview/metrics");
+      const parts = [`Zoom=${m.zoom}x`];
+      if (m.focus_score) {
+        parts.push(`Sharpness=${m.focus_score.tenengrad}`);
+        parts.push(`Lap=${m.focus_score.laplacian_var}`);
+        if (m.focus_score.star_hfr_px !== null) parts.push(`StarHFR=${m.focus_score.star_hfr_px}px`);
+      }
+      if (m.histogram) {
+        parts.push(`HistMed=${m.histogram.median_pct}%`);
+        parts.push(`Clip=${m.histogram.clipped_high_pct}%`);
+        parts.push(`RedClip=${m.histogram.clipped_red_pct}%`);
+      }
+      $("lv-metrics-bar").textContent = parts.join(" | ");
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-ir-shoot-prep").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/ir/shoot-prep", {
+        preset: $("ir-preset").value,
+        output_format: $("ir-format").value,
+        subdir: $("ir-subdir").value,
+        mode: $("cap-mode").value,
+      });
+      renderGallery(data.recent_captures || []);
+      const p = data.prep;
+      $("ir-output-info").textContent =
+        `Prepped ${p.preset}: ${p.output_path} (${p.width}x${p.height}, WB=${p.wb_multipliers.join(",")})`;
+      showAlert(`IR prep complete (${p.preset})`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-ir-batch").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/ir/batch", {
+        input_subdir: $("ir-batch-in").value,
+        output_subdir: $("ir-subdir").value,
+        preset: $("ir-preset").value,
+        output_format: $("ir-format").value,
+      });
+      renderGallery(data.recent_captures || []);
+      $("ir-output-info").textContent = `Batch prepped ${data.count} RAW file(s) -> ${$("ir-subdir").value}`;
+      showAlert(`Batch IR prep finished (${data.count} files)`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-focus-sweep").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/focus-sweep", {
+        steps: Number($("sweep-steps").value),
+        direction: $("sweep-dir").value,
+        speed: 2,
+        pulses_per_step: 2,
+      });
+      renderJob(data.job);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-find-flat").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/astro/find-flat", {
+        target_median_pct: Number($("flat-target").value),
+      });
+      const f = data.flat_exposure;
+      $("astro-assist-info").textContent =
+        `Flat exposure: Tv=${f.shutter_speed}, median=${f.median_pct}% (target ${f.target_pct}%, iters=${f.iterations}, ok=${f.within_tolerance})`;
+      await refreshStatus();
+      showAlert(`Flat shutter found: ${f.shutter_speed} (${f.median_pct}%)`, f.within_tolerance);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-astro-seq").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/astro/sequence", {
+        session_name: $("astro-session").value,
+        frame_type: $("astro-type").value,
+        frames: Number($("astro-frames").value),
+        bulb_duration_s: Number($("astro-bulb").value) || null,
+        interval_s: Number($("astro-interval").value),
+        mode: $("cap-mode").value,
+      });
+      renderJob(data.job);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-astro-cal").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/imaging/astro/calibrate", {
+        session_name: $("astro-session").value,
+      });
+      renderGallery(data.recent_captures || []);
+      const c = data.calibration;
+      $("astro-cal-info").textContent =
+        `Calibrated ${c.lights_count} light(s) (D=${c.darks_count}, F=${c.flats_count}, B=${c.biases_count}) -> ${c.output_dir}`;
+      showAlert(`Calibrated ${c.lights_count} light(s) to 16-bit FITS`, true);
+    } catch (err) { showAlert(err.message); }
+  });
 }
 
 window.addEventListener("DOMContentLoaded", async () => {

@@ -16,6 +16,16 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
 ]
+imaging = [
+    "numpy>=1.24",
+    "rawpy>=0.19",
+    "Pillow>=10.0",
+    "tifffile>=2023.1",
+]
+astro = [
+    "edsdk-bridge[imaging]",
+    "scipy>=1.11",
+]
 
 [project.scripts]
 edsdk-bridge = "edsdk_bridge.cli:main"

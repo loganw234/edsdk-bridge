@@ -137,18 +137,93 @@ class CaptureResult:
 
 
 @dataclass(frozen=True)
+class EvfHistogram:
+    """256-bin Live View Y/R/G/B histogram with pure-Python summary metrics."""
+
+    status: int
+    y: tuple[int, ...]
+    r: tuple[int, ...] = ()
+    g: tuple[int, ...] = ()
+    b: tuple[int, ...] = ()
+
+    @staticmethod
+    def _median_bin(bins: tuple[int, ...]) -> float:
+        total = sum(bins)
+        if total <= 0:
+            return 0.0
+        half = total / 2.0
+        acc = 0
+        for idx, count in enumerate(bins):
+            acc += count
+            if acc >= half:
+                return float(idx)
+        return float(len(bins) - 1)
+
+    @staticmethod
+    def _clipped_high_pct(bins: tuple[int, ...], threshold: int = 250) -> float:
+        total = sum(bins)
+        if total <= 0:
+            return 0.0
+        high = sum(bins[threshold:])
+        return round((high / total) * 100.0, 2)
+
+    def to_dict(self, *, include_bins: bool = False) -> dict[str, Any]:
+        median_y = self._median_bin(self.y)
+        out: dict[str, Any] = {
+            "status": self.status,
+            "median_y": median_y,
+            "median_pct": round((median_y / 255.0) * 100.0, 1),
+            "clipped_high_pct": self._clipped_high_pct(self.y),
+            "clipped_red_pct": self._clipped_high_pct(self.r) if self.r else 0.0,
+        }
+        if include_bins:
+            out["y"] = list(self.y)
+            out["r"] = list(self.r)
+            out["g"] = list(self.g)
+            out["b"] = list(self.b)
+        return out
+
+
+@dataclass(frozen=True)
+class WhiteBalanceState:
+    mode_raw: int
+    mode: str
+    color_temperature_k: int | None
+    allowed_modes: tuple[str, ...] = ()
+    allowed_temperatures_k: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode_raw": self.mode_raw,
+            "mode": self.mode,
+            "color_temperature_k": self.color_temperature_k,
+            "allowed_modes": list(self.allowed_modes),
+            "allowed_temperatures_k": list(self.allowed_temperatures_k),
+        }
+
+
+@dataclass(frozen=True)
 class LiveViewFrame:
     jpeg_bytes: bytes
     sha256: str
     size_bytes: int
     timestamp_utc: str = field(default_factory=utc_now_iso)
+    zoom: int = 1
+    coordinate_system: tuple[int, int] | None = None
+    histogram: EvfHistogram | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "size_bytes": self.size_bytes,
             "sha256": self.sha256,
             "timestamp_utc": self.timestamp_utc,
+            "zoom": self.zoom,
         }
+        if self.coordinate_system is not None:
+            out["coordinate_system"] = list(self.coordinate_system)
+        if self.histogram is not None:
+            out["histogram"] = self.histogram.to_dict()
+        return out
 
 
 @dataclass(frozen=True)

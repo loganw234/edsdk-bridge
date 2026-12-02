@@ -256,3 +256,29 @@ python -u tools/check.py --control
 - **Live EOS R10 verification:**
   - Confirmed `DoEvfAf(OFF)` immediately cleared the latched `EDS_ERR_DEVICE_BUSY` state without power-cycling (`recovery DoEvfAf(OFF) err=0x00000000`).
   - HTTP end-to-end test: 2× `POST /api/focus/af` (`0.64s`, `0.62s`), `POST /api/focus/point`, `POST /api/focus/drive`, `GET /api/liveview/frame` (`123197` B -> `123594` B), direct `POST /api/cameras/disconnect` + reconnect -> `WEB_AF_AND_RECONNECT: PASS`.
+
+
+---
+
+## 2026-12-01 — Full-Spectrum EOS R100 Bring-Up + Optional `[imaging]` IR & Astro Suite
+
+- **Camera / Lens:** `Canon EOS R100` (No IR filter / full-spectrum modded, fw `1.1.0`, `***1414`) + `RF-S18-45mm F4.5-6.3 IS STM`, `AC` power, `ISO 100`, `f/4.5`, `1/40`, `Manual`, `WB = ColorTemp (9500K)`, `DriveMode = 0x1`, `AFMode = 0x1`, `card_files = 2978`.
+- **R100 Exposure & EVF capabilities measured:**
+  - `iso`: 23 choices (0 unmapped), `aperture`: 15 choices (0 unmapped), `shutter_speed`: 53 choices (0 unmapped), `focus_shift = False`.
+  - `WhiteBalance`: 10 choices; `ColorTemperature`: 76 choices (`2500K`..`10000K`).
+  - `evf_img` properties verified: `Evf_Zoom` (`uint32`), `Evf_ZoomPosition` (`EdsPoint`), `Evf_CoordinateSystem` (`6000x3988`), `Evf_HistogramStatus`, `Evf_HistogramY/R/G/B` (256 × `uint32` each). Note: `Evf_Zoom` stays `1` on R100 when `Evf_AFMode` is in Servo/Live tracking (body-specific firmware constraint).
+- **Scope added:**
+  - Zero-dep core: `EvfHistogram`, `WhiteBalanceState`, `capture_evf_frame(include_histogram=True)`, `set_evf_zoom()`, `set_evf_zoom_position()`, `get_white_balance()` / `set_white_balance()`, Bulb `IntervalPlan` + step hooks + `session_manifest.json`.
+  - Optional `[imaging]` (`pyproject.toml` extras `numpy`, `rawpy`, `Pillow`, `tifffile`, lazy imports refusing loudly via `RefusalError` if absent):
+    - `src/edsdk_bridge/imaging/ir.py`: 6 IR/full-spectrum presets (`590nm_goldie`, `665nm_false_color`, `720nm_classic`, `850nm_mono`, `full_spectrum_neutral`, `astro_halpha`), raw-domain linear Bayer WB, 16-bit TIFF / JPEG / PNG export, batch folder prep, and live EVF MJPEG false-color / mono / astro-stretch transforms.
+    - `src/edsdk_bridge/imaging/astro.py`: EVF Tenengrad/Laplacian + star HFR focus scorer, automated `run_focus_sweep()`, histogram-guided `find_flat_exposure()`, pure-NumPy standard 16-bit FITS writer (`write_fits_16bit`), `.CR3 -> 16-bit CFA FITS` (`raw_to_fits_16bit`), and median Master Bias/Dark/Flat session calibration (`calibrate_astro_session`).
+  - Browser studio `IR & Astro` tab + Live View preview filter / zoom / metrics toolbar (`server.py`, `index.html`, `app.js`) and offline CLI subcommands (`imaging-status`, `ir-prep`, `raw-to-fits`).
+  - Tests: `tests/test_imaging.py`.
+
+### Live EOS R100 End-to-End Verification (`rawpy 0.28.0`, `numpy 2.2.6`, `Pillow 13.0.0`, `tifffile 2026.11.26`)
+- Live EVF frame + histogram + focus score + false-color swap: `evf_orig=112503B`, `evf_ir_swap=27969B`, `coord=(6000, 3988)`, `hist={'status': 1, 'median_y': 1.0, 'median_pct': 0.4, 'clipped_high_pct': 0.0, 'clipped_red_pct': 0.0}`, `sharpness=120.53`, `hfr=6.41`.
+- Captured `IMG_0001.JPG` + `IMG_0001.CR3` to Host:
+  - `prep_ir_raw(..., preset="720nm_classic", output_format="tiff16")` -> `6024x4020`, `91,610,010` B, `wb=(1.1, 1.0, 1.375, 1.0)`.
+  - `prep_ir_raw(..., output_format="jpeg")` -> `12,695,718` B; `850nm_mono` -> `9,052,083` B.
+  - `raw_to_fits_16bit(...)` -> `6024x4020`, `bayer=RGGB`, `48,435,840` B (`block_aligned=True`, exact multiple of 2880 B).
+  - `R100_IR_ASTRO_LIVE: PASS`.

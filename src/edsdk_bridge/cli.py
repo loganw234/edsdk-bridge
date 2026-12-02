@@ -14,6 +14,13 @@ from typing import Any
 from edsdk_bridge.agent import ToolRegistry
 from edsdk_bridge.camera import CameraManager
 from edsdk_bridge.errors import BridgeError
+from edsdk_bridge.imaging import (
+    IR_PRESETS,
+    batch_prep_ir_folder,
+    imaging_status,
+    prep_ir_raw,
+    raw_to_fits_16bit,
+)
 from edsdk_bridge.testing import (
     FakeEdSdkLibrary,
     make_r8_profile,
@@ -96,6 +103,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--capture-dir", default="captures", help="Root folder for saved captures.")
     p_web.add_argument("--open", action="store_true", help="Open the UI in the default browser.")
 
+    sub.add_parser("imaging-status", help="Show optional [imaging] dependency availability and IR presets.")
+
+    p_ir = sub.add_parser("ir-prep", help="Offline IR / full-spectrum RAW prep (.CR3/.CR2 -> 16-bit TIFF/JPEG/PNG).")
+    p_ir.add_argument("input_path", help="Input RAW file or folder of RAW files.")
+    p_ir.add_argument("--out", required=True, help="Output file (for single file) or directory (for batch).")
+    p_ir.add_argument("--preset", choices=sorted(IR_PRESETS.keys()), default="720nm_classic")
+    p_ir.add_argument("--format", dest="out_format", choices=["tiff16", "jpeg", "png"], default="tiff16")
+
+    p_fits = sub.add_parser("raw-to-fits", help="Offline Canon RAW (.CR3/.CR2) -> linear 16-bit FITS converter.")
+    p_fits.add_argument("input_path", help="Input RAW file.")
+    p_fits.add_argument("--out", required=True, help="Output .fits file path.")
+    p_fits.add_argument("--frame-type", default="LIGHT", help="FITS IMAGETYP (LIGHT, DARK, FLAT, BIAS).")
+    p_fits.add_argument("--demosaic", action="store_true", help="Write demosaiced 3-plane RGB FITS instead of raw CFA.")
+
     return parser
 
 
@@ -110,6 +131,43 @@ def main(argv: list[str] | None = None) -> int:
         payload = {"ok": True, "tools": reg.list_tools(include_mutating=not args.read_only)}
         _emit(payload, as_json=args.json)
         return 0
+
+    if args.command == "imaging-status":
+        _emit(
+            {"ok": True, "imaging": imaging_status(), "ir_presets": sorted(IR_PRESETS.keys())},
+            as_json=args.json,
+        )
+        return 0
+
+    if args.command == "ir-prep":
+        try:
+            src = Path(args.input_path).expanduser().resolve()
+            if src.is_dir():
+                res_list = batch_prep_ir_folder(
+                    src, args.out, preset=args.preset, output_format=args.out_format
+                )
+                _emit({"ok": True, "count": len(res_list), "results": [r.to_dict() for r in res_list]}, as_json=args.json)
+            else:
+                res_one = prep_ir_raw(src, args.out, preset=args.preset, output_format=args.out_format)
+                _emit({"ok": True, "result": res_one.to_dict()}, as_json=args.json)
+            return 0
+        except BridgeError as exc:
+            _emit({"ok": False, "error": exc.to_dict()}, as_json=args.json)
+            return 1
+
+    if args.command == "raw-to-fits":
+        try:
+            fits_res = raw_to_fits_16bit(
+                args.input_path,
+                args.out,
+                frame_type=args.frame_type,
+                demosaic=args.demosaic,
+            )
+            _emit({"ok": True, "result": fits_res.to_dict()}, as_json=args.json)
+            return 0
+        except BridgeError as exc:
+            _emit({"ok": False, "error": exc.to_dict()}, as_json=args.json)
+            return 1
 
     try:
         with _make_manager(args) as mgr:

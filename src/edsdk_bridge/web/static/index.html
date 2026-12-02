@@ -30,6 +30,12 @@
         <div class="card-head">
           <h2>Live View &amp; Focus</h2>
           <div class="row">
+            <select id="lv-preview-mode" title="Live View filter (IR/Astro modes require [imaging])">
+              <option value="none">Preview: Normal</option>
+              <option value="ir_false_color">IR False Color (R&harr;B)</option>
+              <option value="ir_mono">IR Mono (850nm)</option>
+              <option value="astro_stretch">Astro Stretch</option>
+            </select>
             <select id="lv-output">
               <option value="pc">PC Only</option>
               <option value="tft_and_pc">Camera + PC</option>
@@ -54,7 +60,13 @@
           <button class="btn small focus-btn" data-dir="far" data-speed="1" disabled>Far 1 &rsaquo;</button>
           <button class="btn small focus-btn" data-dir="far" data-speed="2" disabled>Far 2 &raquo;</button>
           <button class="btn small focus-btn" data-dir="far" data-speed="3" disabled>Far 3 &raquo;&raquo;</button>
+          <span class="label">Zoom:</span>
+          <button class="btn small zoom-btn" data-zoom="1" disabled>1&times;</button>
+          <button class="btn small zoom-btn" data-zoom="5" disabled>5&times;</button>
+          <button class="btn small zoom-btn" data-zoom="10" disabled>10&times;</button>
+          <button id="btn-lv-metrics" class="btn small" disabled title="Measure live sharpness, star HFR, and histogram">Metrics</button>
         </div>
+        <div id="lv-metrics-bar" class="muted mono" style="margin-top:6px;font-size:11px;"></div>
         <div class="focus-slider-panel">
           <div class="focus-slider-head">
             <span class="label">Relative Focus: <strong id="focus-pos-val" class="mono">0</strong></span>
@@ -115,6 +127,7 @@
         <button class="tab active" data-tab="tab-capture">Exposure &amp; Capture</button>
         <button class="tab" data-tab="tab-brackets">Bracketing</button>
         <button class="tab" data-tab="tab-focus">Focus Stack</button>
+        <button class="tab" data-tab="tab-ir-astro">IR &amp; Astro</button>
         <button class="tab" data-tab="tab-interval">Intervalometer</button>
         <button class="tab" data-tab="tab-card">SD Card</button>
         <button class="tab" data-tab="tab-tools">Events &amp; Agent API</button>
@@ -236,6 +249,81 @@
         <div class="row mt">
           <button id="btn-fs-run" class="btn primary" disabled>Run Focus Stack</button>
         </div>
+      </div>
+
+      <!-- Tab 3b: Full-Spectrum IR & Astro Prep -->
+      <div id="tab-ir-astro" class="card tab-pane">
+        <div class="card-head">
+          <h2>Full-Spectrum / No-IR &amp; Astro Prep</h2>
+          <span class="badge" id="imaging-badge">Checking [imaging]...</span>
+        </div>
+        <p class="muted" id="imaging-hint">Raw-domain custom WB bypasses Canon's in-camera WB ceiling for 590nm/665nm/720nm/850nm filters.</p>
+
+        <div class="form-grid">
+          <label>IR Preset
+            <select id="ir-preset">
+              <option value="720nm_classic">720nm Classic (R&harr;B Swap)</option>
+              <option value="590nm_goldie">590nm Goldie (R&harr;B Swap)</option>
+              <option value="665nm_false_color">665nm False Color</option>
+              <option value="850nm_mono">850nm Monochrome</option>
+              <option value="full_spectrum_neutral">Full-Spectrum Neutral</option>
+              <option value="astro_halpha">Astro H-Alpha (Linear 16-bit)</option>
+            </select>
+          </label>
+          <label>Output Format
+            <select id="ir-format">
+              <option value="tiff16">16-bit TIFF (+ JPEG preview)</option>
+              <option value="jpeg">8-bit JPEG</option>
+              <option value="png">8-bit PNG</option>
+            </select>
+          </label>
+          <label>Subfolder <input id="ir-subdir" type="text" value="ir_prep"></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-ir-shoot-prep" class="btn primary" disabled>Shoot RAW + IR Prep</button>
+          <input id="ir-batch-in" type="text" value="single" class="w-sm" style="width:110px;" title="Input capture subfolder">
+          <button id="btn-ir-batch" class="btn">Batch Prep Folder</button>
+        </div>
+        <div id="ir-output-info" class="muted mono mt"></div>
+
+        <hr>
+        <h2>Astro Focus Assist &amp; Calibration Sequences</h2>
+        <div class="form-grid">
+          <label>Sweep Steps <input id="sweep-steps" type="number" min="3" max="30" value="7"></label>
+          <label>Sweep Dir
+            <select id="sweep-dir">
+              <option value="far">Far</option>
+              <option value="near">Near</option>
+            </select>
+          </label>
+          <label>Flat Target (%) <input id="flat-target" type="number" min="15" max="80" value="45"></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-focus-sweep" class="btn" disabled>Auto Focus Sweep</button>
+          <button id="btn-find-flat" class="btn" disabled>Auto Flat Exposure</button>
+        </div>
+        <div id="astro-assist-info" class="muted mono mt"></div>
+
+        <hr>
+        <div class="form-grid">
+          <label>Astro Session <input id="astro-session" type="text" value="session_1"></label>
+          <label>Frame Type
+            <select id="astro-type">
+              <option value="lights">Lights</option>
+              <option value="darks">Darks (cap lens)</option>
+              <option value="flats">Flats</option>
+              <option value="biases">Biases</option>
+            </select>
+          </label>
+          <label>Frames <input id="astro-frames" type="number" min="1" max="500" value="5"></label>
+          <label>Bulb (s, 0=Tv) <input id="astro-bulb" type="number" min="0" step="1" value="0"></label>
+          <label>Gap / Interval (s) <input id="astro-interval" type="number" min="0" step="0.5" value="1.0"></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-astro-seq" class="btn primary" disabled>Run Astro Sequence</button>
+          <button id="btn-astro-cal" class="btn">Calibrate Session to 16-bit FITS</button>
+        </div>
+        <div id="astro-cal-info" class="muted mono mt"></div>
       </div>
 
       <!-- Tab 4: Intervalometer -->

@@ -27,9 +27,11 @@ from edsdk_bridge.abi.enums import (
     EdsEvfAf,
     EdsEvfDriveLens,
     EdsEvfOutputDevice,
+    EdsEvfZoom,
     EdsFileCreateDisposition,
     EdsSaveTo,
     EdsShutterButton,
+    EdsWhiteBalance,
 )
 from edsdk_bridge.abi.errors import EdsErrorCode
 from edsdk_bridge.abi.structs import (
@@ -43,6 +45,7 @@ from edsdk_bridge.abi.structs import (
     EdsPropertyDesc,
     EdsPropertyDescEx,
     EdsPropertyEventHandler,
+    EdsSize,
     EdsStateEventHandler,
     EdsStreamRef,
     EdsUInt32,
@@ -71,17 +74,32 @@ from edsdk_bridge.models import (
     CameraInfo,
     CaptureResult,
     DownloadedFile,
+    EvfHistogram,
     ExposureSettings,
     FocusShiftConfig,
     LiveViewFrame,
     PropertyCapability,
     VolumeFileEntry,
+    WhiteBalanceState,
     mask_identifier,
 )
 from edsdk_bridge.runtime.actor import EdSdkActor
 
 _AE_MODE_NAMES: dict[int, str] = {
     int(m): m.name.removeprefix("kEdsAEMode_") for m in EdsAEMode
+}
+_WB_MODE_NAMES: dict[int, str] = {
+    int(m): m.name.removeprefix("kEdsWhiteBalance_") for m in EdsWhiteBalance
+}
+_WB_NAME_TO_CODE: dict[str, int] = {
+    name.lower(): code for code, name in _WB_MODE_NAMES.items()
+}
+_EVF_ZOOM_CODES: dict[int, int] = {
+    1: int(EdsEvfZoom.kEdsEvfZoom_Fit),
+    5: int(EdsEvfZoom.kEdsEvfZoom_x5),
+    6: int(EdsEvfZoom.kEdsEvfZoom_x6),
+    10: int(EdsEvfZoom.kEdsEvfZoom_x10),
+    15: int(EdsEvfZoom.kEdsEvfZoom_x15),
 }
 _PROPERTY_EVENT_NAMES: dict[int, str] = {int(m): m.name for m in PropertyEvent}
 _OBJECT_EVENT_NAMES: dict[int, str] = {int(m): m.name for m in ObjectEvent}
@@ -851,10 +869,10 @@ class CameraSession:
                 except EdSdkError:
                     pass
 
-    def capture_evf_frame(self) -> LiveViewFrame:
+    def capture_evf_frame(self, *, include_histogram: bool = False) -> LiveViewFrame:
         self._require_open()
 
-        def _grab() -> bytes:
+        def _grab() -> tuple[bytes, int, tuple[int, int] | None, EvfHistogram | None]:
             cam = self._require_open()
             raw = self._actor.raw
             stream = EdsStreamRef()
@@ -874,14 +892,176 @@ class CameraSession:
                     n = int(length.value)
                     if n <= 0 or not ptr.value:
                         raise SessionStateError("EVF stream returned 0 bytes.", capability="evf_frame")
-                    return bytes((ctypes.c_ubyte * n).from_address(ptr.value))
+                    jpeg = bytes((ctypes.c_ubyte * n).from_address(ptr.value))
+
+                    zoom_val = 1
+                    z_buf = EdsUInt32()
+                    if raw.EdsGetPropertyData(
+                        evf_img, int(PropertyID.Evf_Zoom), 0, ctypes.sizeof(z_buf), ctypes.byref(z_buf)
+                    ) == int(EdsErrorCode.EDS_ERR_OK):
+                        zoom_val = int(z_buf.value) or 1
+
+                    coord_sys: tuple[int, int] | None = None
+                    sz_buf = EdsSize()
+                    if raw.EdsGetPropertyData(
+                        evf_img,
+                        int(PropertyID.Evf_CoordinateSystem),
+                        0,
+                        ctypes.sizeof(sz_buf),
+                        ctypes.byref(sz_buf),
+                    ) == int(EdsErrorCode.EDS_ERR_OK) and sz_buf.width > 0 and sz_buf.height > 0:
+                        coord_sys = (int(sz_buf.width), int(sz_buf.height))
+
+                    hist: EvfHistogram | None = None
+                    if include_histogram:
+                        st_buf = EdsUInt32()
+                        st_err = raw.EdsGetPropertyData(
+                            evf_img,
+                            int(PropertyID.Evf_HistogramStatus),
+                            0,
+                            ctypes.sizeof(st_buf),
+                            ctypes.byref(st_buf),
+                        )
+                        y_arr = (EdsUInt32 * 256)()
+                        r_arr = (EdsUInt32 * 256)()
+                        g_arr = (EdsUInt32 * 256)()
+                        b_arr = (EdsUInt32 * 256)()
+                        y_err = raw.EdsGetPropertyData(
+                            evf_img,
+                            int(PropertyID.Evf_HistogramY),
+                            0,
+                            ctypes.sizeof(y_arr),
+                            ctypes.byref(y_arr),
+                        )
+                        if y_err == int(EdsErrorCode.EDS_ERR_OK):
+                            r_ok = raw.EdsGetPropertyData(
+                                evf_img, int(PropertyID.Evf_HistogramR), 0, ctypes.sizeof(r_arr), ctypes.byref(r_arr)
+                            ) == int(EdsErrorCode.EDS_ERR_OK)
+                            g_ok = raw.EdsGetPropertyData(
+                                evf_img, int(PropertyID.Evf_HistogramG), 0, ctypes.sizeof(g_arr), ctypes.byref(g_arr)
+                            ) == int(EdsErrorCode.EDS_ERR_OK)
+                            b_ok = raw.EdsGetPropertyData(
+                                evf_img, int(PropertyID.Evf_HistogramB), 0, ctypes.sizeof(b_arr), ctypes.byref(b_arr)
+                            ) == int(EdsErrorCode.EDS_ERR_OK)
+                            hist = EvfHistogram(
+                                status=int(st_buf.value) if st_err == int(EdsErrorCode.EDS_ERR_OK) else 0,
+                                y=tuple(int(v) for v in y_arr),
+                                r=tuple(int(v) for v in r_arr) if r_ok else (),
+                                g=tuple(int(v) for v in g_arr) if g_ok else (),
+                                b=tuple(int(v) for v in b_arr) if b_ok else (),
+                            )
+                    return jpeg, zoom_val, coord_sys, hist
                 finally:
                     raw.EdsRelease(evf_img)
             finally:
                 raw.EdsRelease(stream)
 
-        jpeg = self._actor.call(_grab)
-        return LiveViewFrame(jpeg_bytes=jpeg, sha256=_sha256_bytes(jpeg), size_bytes=len(jpeg))
+        jpeg, zoom_val, coord_sys, hist = self._actor.call(_grab)
+        return LiveViewFrame(
+            jpeg_bytes=jpeg,
+            sha256=_sha256_bytes(jpeg),
+            size_bytes=len(jpeg),
+            zoom=zoom_val,
+            coordinate_system=coord_sys,
+            histogram=hist,
+        )
+
+    def set_evf_zoom(self, zoom: int) -> None:
+        """Set Live View magnification (`1`, `5`, or `10`; camera applies on next EVF frame)."""
+        z = int(zoom)
+        if z not in _EVF_ZOOM_CODES:
+            raise RefusalError(
+                f"Unsupported EVF zoom '{zoom}'.",
+                capability="evf_zoom",
+                requested=zoom,
+                allowed=sorted(_EVF_ZOOM_CODES.keys()),
+            )
+        evf_dev = self.get_property_uint32(PropertyID.Evf_OutputDevice)
+        if (evf_dev & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+            raise RefusalError(
+                "Evf_Zoom requires Live View (Evf_OutputDevice) to include PC output.",
+                capability="evf_live_view",
+                requested=evf_dev,
+            )
+        self.set_property_uint32(PropertyID.Evf_Zoom, _EVF_ZOOM_CODES[z])
+
+    def set_evf_zoom_position(self, x: int, y: int) -> None:
+        """Move the 5x/10x Live View magnification crop rectangle to `(x, y)` in EVF coordinates."""
+        cam = self._require_open()
+        pt = EdsPoint(x=int(x), y=int(y))
+        self._actor.call(
+            lambda: check_eds_error(
+                self._actor.raw.EdsSetPropertyData(
+                    cam, int(PropertyID.Evf_ZoomPosition), 0, ctypes.sizeof(pt), ctypes.byref(pt)
+                ),
+                "EdsSetPropertyData(Evf_ZoomPosition)",
+            )
+        )
+
+    def get_white_balance(self) -> WhiteBalanceState:
+        """Read current White Balance mode, Kelvin color temperature, and live allowed choices."""
+        raw_wb = self.get_property_uint32(PropertyID.WhiteBalance)
+        mode_name = _WB_MODE_NAMES.get(raw_wb, f"0x{raw_wb:X}")
+        wb_desc = self.get_property_desc(PropertyID.WhiteBalance)
+        allowed_modes = tuple(_WB_MODE_NAMES.get(v, f"0x{v:X}") for v in wb_desc)
+
+        temp_k: int | None = None
+        allowed_temps: tuple[int, ...] = ()
+        try:
+            temp_k = self.get_property_uint32(PropertyID.ColorTemperature)
+            allowed_temps = self.get_property_desc(PropertyID.ColorTemperature)
+        except EdSdkError:
+            pass
+        return WhiteBalanceState(
+            mode_raw=raw_wb,
+            mode=mode_name,
+            color_temperature_k=temp_k,
+            allowed_modes=allowed_modes,
+            allowed_temperatures_k=allowed_temps,
+        )
+
+    def set_white_balance(
+        self,
+        *,
+        mode: str | None = None,
+        color_temperature_k: int | None = None,
+    ) -> WhiteBalanceState:
+        """Set White Balance mode and/or Kelvin color temperature (refuses unsupported values)."""
+        if mode is not None:
+            key = str(mode).strip().lower()
+            code = _WB_NAME_TO_CODE.get(key)
+            if code is None:
+                try:
+                    code = int(key, 0)
+                except ValueError as exc:
+                    raise RefusalError(
+                        f"Unknown white balance mode '{mode}'.",
+                        capability="white_balance",
+                        requested=mode,
+                        allowed=sorted(_WB_MODE_NAMES.values()),
+                    ) from exc
+            desc = self.get_property_desc(PropertyID.WhiteBalance)
+            if desc and code not in desc:
+                raise RefusalError(
+                    f"White balance mode '{mode}' not supported by '{self._descriptor.model}'.",
+                    capability="white_balance",
+                    requested=mode,
+                    allowed=[_WB_MODE_NAMES.get(v, f"0x{v:X}") for v in desc],
+                )
+            self.set_property_uint32(PropertyID.WhiteBalance, code)
+
+        if color_temperature_k is not None:
+            k = int(color_temperature_k)
+            t_desc = self.get_property_desc(PropertyID.ColorTemperature)
+            if t_desc and k not in t_desc:
+                raise RefusalError(
+                    f"Color temperature {k}K not supported by '{self._descriptor.model}'.",
+                    capability="color_temperature",
+                    requested=k,
+                    allowed=[int(v) for v in t_desc[:12]],
+                )
+            self.set_property_uint32(PropertyID.ColorTemperature, k)
+        return self.get_white_balance()
 
     def drive_focus(
         self,
