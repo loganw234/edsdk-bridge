@@ -138,6 +138,8 @@ class _CameraState:
     session_open: bool = False
     ui_locked: bool = False
     bulb_active: bool = False
+    evf_af_active: bool = False
+    evf_af_history: list[int] = field(default_factory=list)
     capacity_set: bool = False
     focus_position: int = 0
     shot_counter: int = 0
@@ -463,6 +465,8 @@ class FakeEdSdkLibrary:
         if not cam.session_open:
             return int(EdsErrorCode.EDS_ERR_SESSION_NOT_OPEN)
         pid = int(inPropertyID)
+        if pid == int(PropertyID.Evf_OutputDevice) and cam.evf_af_active:
+            return int(EdsErrorCode.EDS_ERR_DEVICE_BUSY)
         if pid not in cam.properties:
             return int(EdsErrorCode.EDS_ERR_PROPERTIES_UNAVAILABLE)
         src = _deref(inPropertyData)
@@ -560,7 +564,12 @@ class FakeEdSdkLibrary:
                 return int(EdsErrorCode.EDS_ERR_INVALID_PARAMETER)
             cam.bulb_active = False
             return self._trigger_capture(cam)
-        if cmd in (int(CameraCommand.ExtendShutDownTimer), int(CameraCommand.DoEvfAf)):
+        if cmd == int(CameraCommand.DoEvfAf):
+            param = int(inParam)
+            cam.evf_af_history.append(param)
+            cam.evf_af_active = param != 0
+            return int(EdsErrorCode.EDS_ERR_OK)
+        if cmd == int(CameraCommand.ExtendShutDownTimer):
             return int(EdsErrorCode.EDS_ERR_OK)
         return int(EdsErrorCode.EDS_ERR_NOT_SUPPORTED)
 

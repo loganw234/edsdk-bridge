@@ -24,6 +24,7 @@ from edsdk_bridge.abi.enums import (
     EdsAccess,
     EdsAEMode,
     EdsBatteryLevel2,
+    EdsEvfAf,
     EdsEvfDriveLens,
     EdsEvfOutputDevice,
     EdsFileCreateDisposition,
@@ -137,6 +138,7 @@ class CameraSession:
         self._descriptor = descriptor
         self._on_close = on_close
         self._open = True
+        self._af_active = False
         self._key_prefix = f"cam_{id(self)}"
 
         self._subscribers_lock = threading.Lock()
@@ -926,14 +928,71 @@ class CameraSession:
             if settle_s > 0 and i < steps - 1:
                 time.sleep(settle_s)
 
-    def autofocus(self) -> None:
+    def autofocus(self, *, duration_s: float = 0.6) -> None:
+        """Pulse Live View AF ON for `duration_s` seconds, then ALWAYS release AF OFF.
+
+        Canon's `DoEvfAf(EvfAf_ON)` is a latched AF-ON hold (especially in Servo AF):
+        leaving it ON wedges subsequent Live View / property / shutter commands with
+        `EDS_ERR_DEVICE_BUSY` until `DoEvfAf(EvfAf_OFF)` is issued.
+        """
+        if duration_s < 0:
+            raise RefusalError(
+                f"Autofocus duration must be >= 0 seconds, got {duration_s}.",
+                capability="autofocus",
+                requested=duration_s,
+            )
+        evf_dev = self.get_property_uint32(PropertyID.Evf_OutputDevice)
+        if (evf_dev & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+            raise RefusalError(
+                "DoEvfAf requires Live View (Evf_OutputDevice) to include PC output. "
+                "Call start_live_view() or use `with session.live_view():` first.",
+                capability="evf_live_view",
+                requested=evf_dev,
+            )
+
         cam = self._require_open()
+        self._af_active = True
         self._actor.call(
             lambda: check_eds_error(
-                self._actor.raw.EdsSendCommand(cam, int(CameraCommand.DoEvfAf), 1),
-                "EdsSendCommand(DoEvfAf)",
+                self._actor.raw.EdsSendCommand(
+                    cam, int(CameraCommand.DoEvfAf), int(EdsEvfAf.kEdsCameraCommand_EvfAf_ON)
+                ),
+                "EdsSendCommand(DoEvfAf, ON)",
             )
         )
+        try:
+            if duration_s > 0:
+                self._actor.pump_events(duration_s)
+        finally:
+            try:
+                if self.is_open:
+                    self._actor.call(
+                        lambda: check_eds_error(
+                            self._actor.raw.EdsSendCommand(
+                                cam, int(CameraCommand.DoEvfAf), int(EdsEvfAf.kEdsCameraCommand_EvfAf_OFF)
+                            ),
+                            "EdsSendCommand(DoEvfAf, OFF)",
+                        ),
+                        timeout=5.0,
+                    )
+            finally:
+                self._af_active = False
+
+    def stop_autofocus(self) -> None:
+        """Explicitly release Live View AF (`DoEvfAf(EvfAf_OFF)`)."""
+        cam = self._require_open()
+        try:
+            self._actor.call(
+                lambda: check_eds_error(
+                    self._actor.raw.EdsSendCommand(
+                        cam, int(CameraCommand.DoEvfAf), int(EdsEvfAf.kEdsCameraCommand_EvfAf_OFF)
+                    ),
+                    "EdsSendCommand(DoEvfAf, OFF)",
+                ),
+                timeout=5.0,
+            )
+        finally:
+            self._af_active = False
 
     def set_af_point(self, x: int, y: int, *, lock: bool = False) -> None:
         cam = self._require_open()
@@ -1162,6 +1221,14 @@ class CameraSession:
 
             def _teardown() -> None:
                 raw = self._actor.raw
+                if self._af_active:
+                    try:
+                        raw.EdsSendCommand(
+                            cam, int(CameraCommand.DoEvfAf), int(EdsEvfAf.kEdsCameraCommand_EvfAf_OFF)
+                        )
+                    except Exception:
+                        pass
+                    self._af_active = False
                 unregistered_all = True
                 for fn, event_all, null_cb in (
                     (raw.EdsSetPropertyEventHandler, int(PropertyEvent.All), null_prop),

@@ -170,13 +170,17 @@ def test_live_view_drive_focus_and_af_point() -> None:
             cam.drive_focus("near", speed=2, steps=3)
             assert sdk.camera_state(0).focus_position == 0
 
-            cam.autofocus()
+            cam.autofocus(duration_s=0.02)
+            assert sdk.camera_state(0).evf_af_history == [1, 0]
+            assert sdk.camera_state(0).evf_af_active is False
             cam.set_af_point(640, 480, lock=True)
             assert sdk.camera_state(0).last_frame_point == (640, 480, True)
 
-        # After exiting live_view(), EVF is back to TFT and drive_focus refuses again
+        # After exiting live_view(), EVF is back to TFT and drive_focus / autofocus refuse again
         with pytest.raises(RefusalError):
             cam.drive_focus("near", speed=1, steps=1)
+        with pytest.raises(RefusalError):
+            cam.autofocus(duration_s=0.01)
 
     assert sdk.leaked_handles() == {}
 

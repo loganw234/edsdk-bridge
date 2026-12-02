@@ -241,3 +241,18 @@ python -u tools/check.py --control
   - `src/edsdk_bridge/web/server.py`: clear `_live_view_active = False` before calling `stop_live_view()` / `close()` and on `StateEvent.Shutdown`; cleanly ignore aborted client socket writes.
   - `tests/test_camera_session.py`: added `test_null_event_handler_ctypes_abi_and_reconnect_cycles`.
 - **Live EOS R10 verification:** 3 consecutive `scan -> connect -> start_live_view -> evf_frame -> disconnect` cycles (cycle 1 disconnecting while Live View was still active): `cycle=1..3 PASS` (`121432` B, `121856` B, `121522` B), `post_3_cycles_scan_cameras=1`, `RECONNECT_STRESS: PASS`.
+
+
+---
+
+## 2026-12-01 — Live View AF Latch Fix (`DoEvfAf` ON/OFF Pulse)
+
+- **Symptom reported on live EOS R10:** Clicking `AF` in Live View caused subsequent camera commands (Live View stop/start, property writes, shutter) to hang or return `EDS_ERR_DEVICE_BUSY (0x00000081)` — even across a fresh session until `DoEvfAf(OFF)` was sent.
+- **Root cause:** Canon's `EdsSendCommand(cam, kEdsCameraCommand_DoEvfAf, kEdsCameraCommand_EvfAf_ON)` (`1`) is a latched AF-ON hold (especially in Servo AF, `AFMode = 0x1`). `CameraSession.autofocus()` previously sent `DoEvfAf(1)` and never sent `DoEvfAf(0)` (`kEdsCameraCommand_EvfAf_OFF`).
+- **Fix applied:**
+  - `src/edsdk_bridge/camera/session.py`: `autofocus(duration_s=0.6)` now validates PC Live View is active, sends `DoEvfAf(EvfAf_ON)`, pumps events for `duration_s`, and **always** sends `DoEvfAf(EvfAf_OFF)` in `finally` (plus a best-effort `DoEvfAf(EvfAf_OFF)` in `close()` if `_af_active` is still set, and an explicit `stop_autofocus()` helper).
+  - `src/edsdk_bridge/testing/fake_sdk.py`: tracks `evf_af_active` + `evf_af_history` and mirrors real EOS R10 firmware by returning `EDS_ERR_DEVICE_BUSY` on `Evf_OutputDevice` writes while AF is latched ON.
+  - `tests/test_camera_session.py`: asserts `evf_af_history == [1, 0]`, `evf_af_active is False`, and refusal when Live View PC output is inactive.
+- **Live EOS R10 verification:**
+  - Confirmed `DoEvfAf(OFF)` immediately cleared the latched `EDS_ERR_DEVICE_BUSY` state without power-cycling (`recovery DoEvfAf(OFF) err=0x00000000`).
+  - HTTP end-to-end test: 2× `POST /api/focus/af` (`0.64s`, `0.62s`), `POST /api/focus/point`, `POST /api/focus/drive`, `GET /api/liveview/frame` (`123197` B -> `123594` B), direct `POST /api/cameras/disconnect` + reconnect -> `WEB_AF_AND_RECONNECT: PASS`.
