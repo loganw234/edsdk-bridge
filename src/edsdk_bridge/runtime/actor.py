@@ -11,6 +11,7 @@ Every EDSDK C call executes on one dedicated worker thread that owns:
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from edsdk_bridge.errors import SessionStateError, check_eds_error
-from edsdk_bridge.runtime.os_pump import OsPump, default_os_pump
+from edsdk_bridge.runtime.os_pump import MacOsRunLoopPump, OsPump, default_os_pump
 
 T = TypeVar("T")
 
@@ -56,6 +57,33 @@ class EdSdkActor:
         self._closed = False
         self._pinned_callbacks: dict[str, Any] = {}
         self._lock = threading.Lock()
+        self._main_runloop_pump: MacOsRunLoopPump | None = None
+
+    def _wait_for_event(self, event: threading.Event, timeout: float) -> bool:
+        """Wait for `event`, pumping macOS CFRunLoopGetMain when waiting on the main thread.
+
+        On macOS, Canon EDSDK uses Apple's ImageCaptureCore (ICDeviceBrowser / ptpcamerad),
+        which dispatches USB device-discovery and session callbacks onto the main thread's
+        RunLoop. Blocking the main thread in Event.wait() starves ImageCaptureCore.
+        """
+        if (
+            sys.platform == "darwin"
+            and not self._is_fake
+            and threading.current_thread() is threading.main_thread()
+        ):
+            if self._main_runloop_pump is None:
+                pump = MacOsRunLoopPump(slice_seconds=0.01)
+                pump.on_thread_start()
+                self._main_runloop_pump = pump
+            deadline = time.monotonic() + max(0.0, timeout)
+            while not event.is_set():
+                self._main_runloop_pump.pump_once()
+                if event.wait(timeout=0.005):
+                    return True
+                if time.monotonic() >= deadline:
+                    return event.is_set()
+            return True
+        return event.wait(timeout=timeout)
 
     @property
     def raw(self) -> Any:
@@ -88,7 +116,7 @@ class EdSdkActor:
             )
             self._thread.start()
 
-        if not self._started.wait(timeout=timeout):
+        if not self._wait_for_event(self._started, timeout=timeout):
             raise SessionStateError(
                 f"EdSdkActor failed to start within {timeout}s.",
                 capability="sdk_actor",
@@ -160,7 +188,7 @@ class EdSdkActor:
 
         item = _WorkItem(fn=fn, done=threading.Event())
         self._queue.put(item)
-        if not item.done.wait(timeout=timeout):
+        if not self._wait_for_event(item.done, timeout=timeout):
             raise SessionStateError(
                 f"Timed out waiting {timeout}s for SDK actor call.",
                 capability="sdk_actor",

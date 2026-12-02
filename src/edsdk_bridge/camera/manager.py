@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,7 @@ class CameraManager:
         )
         self._sessions: list[CameraSession] = []
         self._started = False
+        self._macos_discovery_done = False
 
     @classmethod
     def from_library(cls, path: str | Path | None = None) -> CameraManager:
@@ -75,7 +78,7 @@ class CameraManager:
                 capability="camera_manager",
             )
 
-    def list_cameras(self) -> list[CameraDescriptor]:
+    def list_cameras(self, *, discovery_timeout: float = 2.0) -> list[CameraDescriptor]:
         self._require_started()
 
         def _enum() -> list[CameraDescriptor]:
@@ -112,10 +115,36 @@ class CameraManager:
             finally:
                 raw.EdsRelease(cam_list)
 
-        return self._actor.call(_enum)
+        cams = self._actor.call(_enum)
+        # On macOS, ImageCaptureCore / ptpcamerad launches asynchronously (~50-300ms) after
+        # EdsInitializeSDK() and delivers ICDeviceAdded via CFRunLoopGetMain().
+        if (
+            not cams
+            and sys.platform == "darwin"
+            and not self._actor._is_fake
+            and not self._macos_discovery_done
+            and discovery_timeout > 0
+        ):
+            deadline = time.monotonic() + discovery_timeout
+            while not cams and time.monotonic() < deadline:
+                self._actor.pump_events(0.1)
+                cams = self._actor.call(_enum)
+        if cams or sys.platform == "darwin":
+            self._macos_discovery_done = True
+        return cams
 
-    def open(self, index: int = 0) -> CameraSession:
+    def open(self, index: int = 0, *, timeout: float | None = None) -> CameraSession:
         self._require_started()
+        if sys.platform == "darwin" and not self._actor._is_fake and not self._macos_discovery_done:
+            self.list_cameras()
+
+        # On macOS, ptpcamerad preflights the inserted SD card catalog during EdsOpenSession,
+        # which can exceed 30s on cards holding thousands of photos.
+        effective_timeout = (
+            float(timeout)
+            if timeout is not None
+            else (240.0 if (sys.platform == "darwin" and not self._actor._is_fake) else 30.0)
+        )
 
         def _open_one() -> tuple[EdsCameraRef, CameraDescriptor]:
             raw = self._actor.raw
@@ -161,7 +190,7 @@ class CameraManager:
             finally:
                 raw.EdsRelease(cam_list)
 
-        cam_ref, desc = self._actor.call(_open_one)
+        cam_ref, desc = self._actor.call(_open_one, timeout=effective_timeout)
         session = CameraSession(self._actor, cam_ref, desc, on_close=self._remove_session)
         self._sessions.append(session)
         return session
