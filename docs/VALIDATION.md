@@ -343,3 +343,27 @@ python -u tools/check.py --control
   - `evf_frame`: `valid_jpeg=True`, `151,915` B
   - `host_shoot` (`EdsCreateFileStream` UTF-8 path on `darwin`): transferred `IMG_0001.JPG` (`7,083,743` B) + `IMG_0001.CR3` (`18,031,450` B) with SHA-256 provenance, `probe_rc=0`.
 - **Negative controls on macOS ARM64 (`tools/check.py --control`):** `CONTROLS VERDICT: PASS (4 negative controls verified red on planted faults)`.
+
+
+---
+
+## 2026-12-02 — Live Linux `x86_64` Verification (`nvidia-box`, Ubuntu 24.04.4 LTS)
+
+- **Host / SDK:** `Linux 7.0.0-42-generic x86_64` (`Ubuntu 24.04.4 LTS`), Python `3.12.3`, `libEDSDK.so` (`ELF ['x86_64/64-bit']`, `sha256=bb8c6e0523330f18`, `missing_symbols=0`, `libusb-1.0.so.0` linked, user in `plugdev` group, no `gvfs-gphoto2` conflict).
+- **GCC `x86_64` C ABI struct parity:** Compiled all 25 structs with `gcc -DTARGET_OS_LINUX=1` against Canon's official Linux `EDSDKTypes.h` and verified 100% match with Python `ctypes.sizeof()`:
+  `Linux x86_64 C vs Python struct comparison: checked=25 mismatches=[]`.
+- **Linux `EdsCreateFileStream` fix (`83e18e6`):**
+  - Measured live on `libEDSDK.so` v13.21.10: `EdsCreateFileStreamEx(utf8)` returns `EDS_ERR_FILE_NOT_FOUND (0x00000022)` even though `EDSDK.h` declares it for `TARGET_OS_LINUX`, whereas `EdsCreateFileStream(utf8)` returns `0x00000000` and creates the file cleanly. Updated `CameraSession._create_file_stream_on_actor()` to use `EdsCreateFileStream` on all POSIX platforms (`darwin` and `linux`).
+- **Full 5-stage gate (`tools/check.py --hardware --require-all`):**
+  - `[PASS] ip_hygiene`: 63 candidate files checked, 0 violations
+  - `[PASS] ruff`: All checks passed
+  - `[PASS] header_parity`: Linux `Header/` -> 58 funcs, 136 errors, 198 constants, 37 enums, 25 structs
+  - `[PASS] unit`: `42 passed, 1 skipped in 1.81s`
+  - `[PASS] hardware`: `Canon EOS R10 fw=1.4.0 body=***1731 batt=80% shots=135626 mode=Manual exp=ISO Auto f/6.3 1/100 descs=(iso:27, av:15, tv:56) focus_shift=False card_files=1382`
+  - **`VERDICT: PASS (5 passed, 0 skipped, 0 failed)`**.
+- **Negative controls (`tools/check.py --control`):** `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`.
+- **Controlled `--mutate --shoot --struct-sizes` on Linux `x86_64` (`Canon EOS R10`):**
+  - `ui_lock_and_keep_alive`: `PASS`
+  - `iso_refusal`: `PASS: refused (iso)`
+  - `evf_frame`: `valid_jpeg=True`, `182,799` B
+  - `host_shoot` (`EdsCreateFileStream` UTF-8 path on `linux`): transferred `IMG_0001.JPG` (`7,160,600` B) + `IMG_0001.CR3` (`18,274,650` B) with SHA-256 provenance, `hardware: PASS`.
