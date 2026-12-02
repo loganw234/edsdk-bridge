@@ -29,6 +29,10 @@ with CameraManager.from_library() as mgr:  # reads EDSDK_PATH, or pass path=...
 ```
 
 ```bash
+# Launch the zero-dependency browser studio (Live View MJPEG, exposure, capture, bracketing, focus stack, intervalometer, SD card)
+edsdk-bridge web --open                    # uses EDSDK_PATH (or pass --dll path/to/EDSDK.dll)
+edsdk-bridge --fake-profile r10 web --open # offline demo mode (no camera or DLL needed)
+
 # Machine-readable CLI (use --fake-profile r10 offline, or --dll / EDSDK_PATH for real hardware)
 edsdk-bridge --json list
 edsdk-bridge --json inspect

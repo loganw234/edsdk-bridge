@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>edsdk-bridge — Canon Camera Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <h1>edsdk-bridge</h1>
+      <span class="badge" id="model-badge">Disconnected</span>
+    </div>
+    <div class="conn-controls">
+      <select id="camera-select" title="Detected Canon cameras"></select>
+      <button id="btn-refresh" class="btn">Scan</button>
+      <button id="btn-connect" class="btn primary">Connect</button>
+      <button id="btn-disconnect" class="btn" disabled>Disconnect</button>
+    </div>
+  </header>
+
+  <div id="alert-bar" class="alert hidden"></div>
+
+  <div class="layout">
+    <!-- Left Column: Live View + Telemetry + Recent Captures -->
+    <section class="left-col">
+      <div class="card">
+        <div class="card-head">
+          <h2>Live View &amp; Focus</h2>
+          <div class="row">
+            <select id="lv-output">
+              <option value="pc">PC Only</option>
+              <option value="tft_and_pc">Camera + PC</option>
+            </select>
+            <button id="btn-lv-start" class="btn primary" disabled>Start Live View</button>
+            <button id="btn-lv-stop" class="btn" disabled>Stop</button>
+          </div>
+        </div>
+        <div class="viewport" id="lv-viewport" title="Click inside Live View to set AF point">
+          <img id="lv-img" alt="Live View stream" class="hidden">
+          <div id="lv-placeholder" class="placeholder">
+            Connect a camera and click <strong>Start Live View</strong> for real-time MJPEG preview.
+          </div>
+          <div id="af-marker" class="af-marker hidden"></div>
+        </div>
+        <div class="focus-bar">
+          <span class="label">Focus Jog:</span>
+          <button class="btn small focus-btn" data-dir="near" data-speed="3" disabled>&laquo;&laquo; Near 3</button>
+          <button class="btn small focus-btn" data-dir="near" data-speed="2" disabled>&laquo; Near 2</button>
+          <button class="btn small focus-btn" data-dir="near" data-speed="1" disabled>&lsaquo; Near 1</button>
+          <button id="btn-af" class="btn small" disabled>AF</button>
+          <button class="btn small focus-btn" data-dir="far" data-speed="1" disabled>Far 1 &rsaquo;</button>
+          <button class="btn small focus-btn" data-dir="far" data-speed="2" disabled>Far 2 &raquo;</button>
+          <button class="btn small focus-btn" data-dir="far" data-speed="3" disabled>Far 3 &raquo;&raquo;</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Camera Telemetry</h2>
+          <button id="btn-sync" class="btn small" disabled>Refresh State</button>
+        </div>
+        <div class="telemetry-grid" id="telemetry-grid">
+          <div><span class="k">Model</span><span class="v" id="t-model">--</span></div>
+          <div><span class="k">Firmware</span><span class="v" id="t-fw">--</span></div>
+          <div><span class="k">Body ID</span><span class="v" id="t-body">--</span></div>
+          <div><span class="k">Power</span><span class="v" id="t-batt">--</span></div>
+          <div><span class="k">Mode</span><span class="v" id="t-mode">--</span></div>
+          <div><span class="k">Avail. Shots</span><span class="v" id="t-shots">--</span></div>
+          <div><span class="k">Focus Shift (v13.21)</span><span class="v" id="t-fs">--</span></div>
+          <div><span class="k">Capture Root</span><span class="v mono" id="t-root">--</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Recent Captures</h2>
+          <span class="muted" id="capture-count">0 files</span>
+        </div>
+        <div id="capture-gallery" class="gallery">
+          <div class="muted">Captured JPEGs and RAW provenance will appear here.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Tabbed Controls -->
+    <section class="right-col">
+      <div class="tabs">
+        <button class="tab active" data-tab="tab-capture">Exposure &amp; Capture</button>
+        <button class="tab" data-tab="tab-brackets">Bracketing</button>
+        <button class="tab" data-tab="tab-focus">Focus Stack</button>
+        <button class="tab" data-tab="tab-interval">Intervalometer</button>
+        <button class="tab" data-tab="tab-card">SD Card</button>
+        <button class="tab" data-tab="tab-tools">Events &amp; Agent API</button>
+      </div>
+
+      <!-- Active background workflow banner -->
+      <div id="job-banner" class="card job-banner hidden">
+        <div class="card-head">
+          <strong id="job-title">Workflow running...</strong>
+          <button id="btn-job-cancel" class="btn danger small">Cancel</button>
+        </div>
+        <div class="progress-track"><div id="job-bar" class="progress-fill"></div></div>
+        <div id="job-detail" class="muted"></div>
+      </div>
+
+      <!-- Tab 1: Exposure & Single / Bulb Capture -->
+      <div id="tab-capture" class="card tab-pane active">
+        <h2>Capability-Driven Exposure</h2>
+        <p class="muted">Dropdown choices are populated live from <code>EdsGetPropertyDesc</code>; unsupported values are refused by name.</p>
+        <div class="form-grid">
+          <label>ISO <select id="exp-iso" disabled></select></label>
+          <label>Aperture <select id="exp-av" disabled></select></label>
+          <label>Shutter <select id="exp-tv" disabled></select></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-apply-exp" class="btn primary" disabled>Apply &amp; Verify</button>
+        </div>
+
+        <hr>
+        <h2>Capture &amp; Bulb</h2>
+        <div class="form-grid">
+          <label>Save To
+            <select id="cap-save-to">
+              <option value="host">Host (PC)</option>
+              <option value="both">Both (Host + Card)</option>
+              <option value="camera">Camera Card Only</option>
+            </select>
+          </label>
+          <label>Shutter Mode
+            <select id="cap-mode">
+              <option value="press_shutter_no_af">PressShutter (No AF)</option>
+              <option value="press_shutter">PressShutter (With AF)</option>
+              <option value="take_picture">TakePicture (Legacy)</option>
+            </select>
+          </label>
+          <label>Subfolder <input id="cap-subdir" type="text" value="single"></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-shoot" class="btn primary" disabled>Take Photo</button>
+          <input id="bulb-sec" type="number" min="0.5" step="0.5" value="2.0" class="w-sm" title="Bulb duration (s)">
+          <button id="btn-bulb" class="btn" disabled>Bulb Shoot (s)</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Exposure Bracketing -->
+      <div id="tab-brackets" class="card tab-pane">
+        <h2>EV Bracket Generator &amp; Runner</h2>
+        <div class="form-grid">
+          <label>Brackets
+            <select id="brk-count"><option>3</option><option>5</option><option>7</option></select>
+          </label>
+          <label>Step (EV)
+            <select id="brk-step">
+              <option value="0.33">1/3 EV</option>
+              <option value="0.67">2/3 EV</option>
+              <option value="1.0" selected>1.0 EV</option>
+              <option value="1.5">1.5 EV</option>
+              <option value="2.0">2.0 EV</option>
+            </select>
+          </label>
+          <label>Vary
+            <select id="brk-vary">
+              <option value="shutter_speed">Shutter Speed</option>
+              <option value="iso">ISO</option>
+              <option value="aperture">Aperture</option>
+            </select>
+          </label>
+        </div>
+        <div class="row mt">
+          <button id="btn-brk-gen" class="btn" disabled>Generate From Live Camera</button>
+          <button id="btn-brk-add" class="btn small">+ Add Row</button>
+          <button id="btn-brk-validate" class="btn" disabled>Dry-Run Preflight</button>
+          <button id="btn-brk-run" class="btn primary" disabled>Run Sequence</button>
+        </div>
+        <div id="brk-validation" class="mt muted"></div>
+        <table class="data-table mt">
+          <thead><tr><th>Name</th><th>ISO</th><th>Av</th><th>Tv</th><th>Frames</th><th></th></tr></thead>
+          <tbody id="brk-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- Tab 3: Focus Stacking -->
+      <div id="tab-focus" class="card tab-pane">
+        <h2>Lens-Drive Focus Stack</h2>
+        <p class="muted">Automatically manages EVF, switches Continuous Drive to Single Shooting (restoring afterward), and reverses the exact total pulse count.</p>
+        <div class="form-grid">
+          <label>Steps <input id="fs-steps" type="number" min="2" max="200" value="5"></label>
+          <label>Direction
+            <select id="fs-dir">
+              <option value="near">Near (Closer)</option>
+              <option value="far">Far (Infinity)</option>
+            </select>
+          </label>
+          <label>Speed
+            <select id="fs-speed">
+              <option value="1">1 (Fine)</option>
+              <option value="2" selected>2 (Medium)</option>
+              <option value="3">3 (Coarse)</option>
+            </select>
+          </label>
+          <label>Pulses / Step <input id="fs-pulses" type="number" min="1" max="50" value="3"></label>
+          <label>Settle (s) <input id="fs-settle" type="number" min="0" step="0.05" value="0.35"></label>
+          <label>Subfolder <input id="fs-subdir" type="text" value="focus_stack"></label>
+        </div>
+        <div class="row mt">
+          <label class="check"><input id="fs-reset" type="checkbox" checked> Reverse exact pulses after stack</label>
+          <label class="check"><input id="fs-single" type="checkbox" checked> Force Single Drive (restore after)</label>
+        </div>
+        <div class="row mt">
+          <button id="btn-fs-run" class="btn primary" disabled>Run Focus Stack</button>
+        </div>
+      </div>
+
+      <!-- Tab 4: Intervalometer -->
+      <div id="tab-interval" class="card tab-pane">
+        <h2>Intervalometer / Timelapse</h2>
+        <div class="form-grid">
+          <label>Frames <input id="int-frames" type="number" min="1" max="10000" value="5"></label>
+          <label>Interval (s) <input id="int-sec" type="number" min="0" step="0.5" value="2.0"></label>
+          <label>Subfolder <input id="int-subdir" type="text" value="timelapse"></label>
+        </div>
+        <div class="row mt">
+          <button id="btn-int-run" class="btn primary" disabled>Start Intervalometer</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: SD Card Browser -->
+      <div id="tab-card" class="card tab-pane">
+        <div class="card-head">
+          <h2>Camera Card Browser</h2>
+          <div class="row">
+            <button id="btn-card-list" class="btn" disabled>List Files</button>
+            <input id="card-max" type="number" min="1" value="5" class="w-sm" title="Max newest files to download">
+            <button id="btn-card-dl" class="btn primary" disabled>Download Newest N</button>
+          </div>
+        </div>
+        <div id="card-summary" class="muted mt">Click "List Files" to traverse all camera card volumes.</div>
+        <div id="card-list" class="log-box mt"></div>
+      </div>
+
+      <!-- Tab 6: Live Events & Agent ToolRegistry -->
+      <div id="tab-tools" class="card tab-pane">
+        <h2>Live Camera Event Stream (SSE)</h2>
+        <div id="event-log" class="log-box"></div>
+        <hr>
+        <div class="card-head">
+          <h2>AI-Agent ToolRegistry Schemas</h2>
+          <button id="btn-load-tools" class="btn small">Reload Schemas</button>
+        </div>
+        <pre id="tools-json" class="log-box mono"></pre>
+      </div>
+    </section>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

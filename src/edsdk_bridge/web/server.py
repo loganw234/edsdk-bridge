@@ -1,0 +1,830 @@
+"""Zero-dependency HTTP + MJPEG Live View + SSE server for edsdk-bridge.
+
+Serves both:
+- A clean browser UI (`GET /`) demonstrating every major edsdk-bridge capability
+  (multi-camera discovery, Live View MJPEG streaming, click-to-AF, manual focus jog,
+  capability-driven exposure controls, single/bulb capture with JPEG preview,
+  EV bracketing with preflight validation, lens-drive focus stacking, intervalometer,
+  SD card browser, live camera event log, and AI-agent ToolRegistry explorer).
+- A clean JSON REST API (`/api/*`) + MJPEG stream (`/api/liveview/stream`) +
+  SSE event stream (`/api/events`) backed by `CameraManager` and `EdSdkActor`.
+
+Binds to `127.0.0.1` by default for safety. Zero third-party runtime dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import queue
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from edsdk_bridge.abi.errors import EdsErrorCode
+from edsdk_bridge.agent import ToolRegistry
+from edsdk_bridge.camera import CameraManager, CameraSession
+from edsdk_bridge.errors import BridgeError, EdSdkError, RefusalError
+from edsdk_bridge.models import CameraEvent, DownloadedFile, utc_now_iso
+from edsdk_bridge.workflows import (
+    BracketPlan,
+    BracketStep,
+    FocusStackPlan,
+    IntervalPlan,
+    generate_ev_brackets,
+    run_bracket_sequence,
+    run_focus_stack,
+    run_intervalometer,
+    validate_bracket_plan,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@dataclass
+class _JobState:
+    job_id: str
+    kind: str
+    status: str = "running"  # running, completed, cancelled, error
+    current: int = 0
+    total: int = 0
+    detail: str = ""
+    result: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    started_at: str = field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "status": self.status,
+            "current": self.current,
+            "total": self.total,
+            "detail": self.detail,
+            "result": self.result,
+            "error": self.error,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+class BridgeWebController:
+    """Thread-safe application controller shared across HTTP request threads."""
+
+    def __init__(
+        self,
+        manager: CameraManager,
+        *,
+        capture_root: str | Path = "captures",
+    ) -> None:
+        self._manager = manager
+        self._capture_root = Path(capture_root).expanduser().resolve()
+        self._capture_root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+        self._session: CameraSession | None = None
+        self._unsub_events: Any = None
+        self._live_view_active = False
+        self._live_view_output = "pc"
+        self._recent_captures: list[dict[str, Any]] = []
+        self._capture_index: dict[str, Path] = {}
+
+        self._event_lock = threading.Lock()
+        self._event_history: list[dict[str, Any]] = []
+        self._sse_clients: list[queue.Queue[dict[str, Any]]] = []
+
+        self._job_counter = 0
+        self._active_job: _JobState | None = None
+        self._job_history: list[_JobState] = []
+
+        self._registry = ToolRegistry(manager)
+
+    @property
+    def capture_root(self) -> Path:
+        return self._capture_root
+
+    def _emit_event(self, payload: dict[str, Any]) -> None:
+        with self._event_lock:
+            self._event_history.append(payload)
+            if len(self._event_history) > 200:
+                self._event_history = self._event_history[-200:]
+            clients = list(self._sse_clients)
+        for q in clients:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    def _on_camera_event(self, event: CameraEvent) -> None:
+        self._emit_event({"type": "camera_event", "event": event.to_dict()})
+
+    def subscribe_sse(self) -> tuple[queue.Queue[dict[str, Any]], list[dict[str, Any]]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=128)
+        with self._event_lock:
+            history = list(self._event_history[-30:])
+            self._sse_clients.append(q)
+        return q, history
+
+    def unsubscribe_sse(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._event_lock:
+            if q in self._sse_clients:
+                self._sse_clients.remove(q)
+
+    def _require_session(self) -> CameraSession:
+        with self._lock:
+            if self._session is None or not self._session.is_open:
+                raise RefusalError(
+                    "No camera is currently connected. Call POST /api/cameras/connect first.",
+                    capability="camera_connection",
+                )
+            return self._session
+
+    def _require_no_active_job(self) -> None:
+        with self._lock:
+            if self._active_job is not None and self._active_job.status == "running":
+                raise RefusalError(
+                    f"Workflow job '{self._active_job.job_id}' ({self._active_job.kind}) is already running.",
+                    capability="workflow_concurrency",
+                )
+
+    def _resolve_capture_subdir(self, raw_subdir: str | None) -> Path:
+        if not raw_subdir or not str(raw_subdir).strip():
+            return self._capture_root
+        clean = str(raw_subdir).strip().replace("\\", "/")
+        candidate = (self._capture_root / clean).resolve()
+        try:
+            candidate.relative_to(self._capture_root)
+        except ValueError as exc:
+            raise RefusalError(
+                f"Capture subfolder '{raw_subdir}' escapes capture root '{self._capture_root}'.",
+                capability="capture_path",
+                requested=raw_subdir,
+            ) from exc
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+
+    def _record_files(self, files: tuple[DownloadedFile, ...] | list[DownloadedFile]) -> None:
+        with self._lock:
+            for f in files:
+                p = Path(f.path).resolve()
+                key = f"{f.sha256[:12]}_{f.filename}"
+                self._capture_index[key] = p
+                entry = f.to_dict()
+                entry["key"] = key
+                entry["is_jpeg"] = p.suffix.lower() in (".jpg", ".jpeg")
+                self._recent_captures.insert(0, entry)
+            self._recent_captures = self._recent_captures[:60]
+
+    def get_capture_file_path(self, key: str) -> Path | None:
+        with self._lock:
+            p = self._capture_index.get(key)
+        if p is not None and p.is_file():
+            return p
+        return None
+
+    # --- Camera lifecycle & state ---
+
+    def list_cameras(self) -> dict[str, Any]:
+        cams = [c.to_dict() for c in self._manager.list_cameras()]
+        return {"cameras": cams, "connected": self._session is not None and self._session.is_open}
+
+    def connect(self, index: int = 0) -> dict[str, Any]:
+        with self._lock:
+            self._require_no_active_job()
+            if self._session is not None:
+                self.disconnect()
+            session = self._manager.open(index)
+            self._session = session
+            self._unsub_events = session.subscribe_events(self._on_camera_event)
+            self._live_view_active = False
+            snap = session.snapshot()
+        self._emit_event({"type": "status", "connected": True, "model": snap["info"]["model"]})
+        return {"connected": True, "snapshot": snap}
+
+    def disconnect(self) -> dict[str, Any]:
+        with self._lock:
+            self._require_no_active_job()
+            if self._unsub_events is not None:
+                try:
+                    self._unsub_events()
+                except Exception:
+                    pass
+                self._unsub_events = None
+            if self._session is not None:
+                if self._live_view_active:
+                    try:
+                        self._session.stop_live_view()
+                    except Exception:
+                        pass
+                    self._live_view_active = False
+                self._session.close()
+                self._session = None
+        self._emit_event({"type": "status", "connected": False})
+        return {"connected": False}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            connected = self._session is not None and self._session.is_open
+            snap = self._session.snapshot() if connected and self._session is not None else None
+            job = self._active_job.to_dict() if self._active_job is not None else None
+            return {
+                "connected": connected,
+                "live_view_active": self._live_view_active,
+                "live_view_output": self._live_view_output,
+                "capture_root": str(self._capture_root),
+                "snapshot": snap,
+                "active_job": job,
+                "recent_captures": list(self._recent_captures[:24]),
+            }
+
+    # --- Exposure & Focus ---
+
+    def set_exposure(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        exp = cam.set_exposure(
+            iso=body.get("iso"),
+            aperture=body.get("aperture"),
+            shutter_speed=body.get("shutter_speed"),
+            verify=bool(body.get("verify", True)),
+        )
+        return {"exposure": exp.to_dict()}
+
+    def start_live_view(self, output: str = "pc") -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        cam.start_live_view(output=output)
+        with self._lock:
+            self._live_view_active = True
+            self._live_view_output = output
+        return {"live_view_active": True, "output": output}
+
+    def stop_live_view(self) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        cam.stop_live_view()
+        with self._lock:
+            self._live_view_active = False
+        return {"live_view_active": False}
+
+    def grab_evf_jpeg(self, *, retries: int = 8) -> bytes:
+        cam = self._require_session()
+        if not self._live_view_active:
+            raise RefusalError(
+                "Live View is not active. Call POST /api/liveview/start first.",
+                capability="evf_live_view",
+            )
+        last_err: Exception | None = None
+        for _ in range(max(1, retries)):
+            try:
+                return cam.capture_evf_frame().jpeg_bytes
+            except EdSdkError as exc:
+                if exc.code in (
+                    int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY),
+                    int(EdsErrorCode.EDS_ERR_DEVICE_BUSY),
+                ):
+                    last_err = exc
+                    time.sleep(0.1)
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+        raise RefusalError("Unable to fetch EVF frame.", capability="evf_live_view")
+
+    def drive_focus(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        direction = str(body.get("direction", "far"))
+        speed = int(body.get("speed", 2))
+        steps = int(body.get("steps", 1))
+        cam.drive_focus(direction, speed=speed, steps=steps)
+        return {"direction": direction, "speed": speed, "steps": steps}
+
+    def autofocus(self) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        cam.autofocus()
+        return {"autofocus": "triggered"}
+
+    def set_af_point(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        x = int(body["x"])
+        y = int(body["y"])
+        lock = bool(body.get("lock", False))
+        cam.set_af_point(x, y, lock=lock)
+        return {"x": x, "y": y, "lock": lock}
+
+    # --- Single Shot & Bulb ---
+
+    def shoot(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        save_to = str(body.get("save_to", "host"))
+        mode = str(body.get("mode", "press_shutter_no_af"))
+        out_dir = self._resolve_capture_subdir(body.get("subdir")) if save_to in ("host", "both") else None
+        res = cam.shoot(save_to=save_to, download_dir=out_dir, mode=mode)
+        self._record_files(res.files)
+        self._emit_event({"type": "capture", "capture": res.to_dict()})
+        return {"capture": res.to_dict(), "recent_captures": list(self._recent_captures[:24])}
+
+    def bulb_shoot(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        duration = float(body.get("duration_seconds", 2.0))
+        save_to = str(body.get("save_to", "host"))
+        out_dir = self._resolve_capture_subdir(body.get("subdir")) if save_to in ("host", "both") else None
+        res = cam.bulb_shoot(duration, save_to=save_to, download_dir=out_dir)
+        self._record_files(res.files)
+        self._emit_event({"type": "capture", "capture": res.to_dict()})
+        return {"capture": res.to_dict(), "recent_captures": list(self._recent_captures[:24])}
+
+    # --- Card Browser ---
+
+    def list_card_files(self) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        files = [f.to_dict() for f in cam.list_card_files()]
+        return {"count": len(files), "files": files}
+
+    def download_card_files(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_no_active_job()
+        cam = self._require_session()
+        max_files_raw = body.get("max_files")
+        max_files = int(max_files_raw) if max_files_raw is not None else None
+        out_dir = self._resolve_capture_subdir(body.get("subdir") or "card_downloads")
+        files = cam.download_card_files(out_dir, max_files=max_files, newest_first=True)
+        self._record_files(files)
+        return {"count": len(files), "files": [f.to_dict() for f in files]}
+
+    # --- Workflows (Async Background Jobs with Cooperative Cancel) ---
+
+    def generate_brackets(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        steps = generate_ev_brackets(
+            cam,
+            count=int(body.get("count", 3)),
+            stops_step=float(body.get("stops_step", 1.0)),
+            vary=str(body.get("vary", "shutter_speed")),
+            frames_per_bracket=int(body.get("frames_per_bracket", 1)),
+        )
+        return {"steps": [s.to_dict() for s in steps]}
+
+    def _parse_bracket_plan(self, body: dict[str, Any]) -> BracketPlan:
+        raw_steps = body.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise RefusalError("'steps' must be a non-empty list.", capability="brackets")
+        steps = tuple(
+            BracketStep(
+                name=str(s.get("name", f"Bracket {i + 1}")),
+                iso=s.get("iso") if s.get("iso") not in ("", None) else None,
+                aperture=s.get("aperture") if s.get("aperture") not in ("", None) else None,
+                shutter_speed=s.get("shutter_speed") if s.get("shutter_speed") not in ("", None) else None,
+                frames=int(s.get("frames", 1)),
+                delay_s=float(s.get("delay_s", 0.0)),
+            )
+            for i, s in enumerate(raw_steps)
+        )
+        save_to = str(body.get("save_to", "host"))
+        out_dir = (
+            self._resolve_capture_subdir(body.get("subdir") or "brackets")
+            if save_to in ("host", "both")
+            else None
+        )
+        return BracketPlan(
+            steps=steps,
+            save_to=save_to,
+            download_dir=out_dir,
+            mode=str(body.get("mode", "press_shutter_no_af")),
+            verify_settings=bool(body.get("verify_settings", True)),
+            restore_exposure=bool(body.get("restore_exposure", True)),
+            write_manifest=True,
+        )
+
+    def validate_brackets(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        plan = self._parse_bracket_plan(body)
+        items = validate_bracket_plan(cam, plan)
+        return {
+            "all_valid": all(i.valid for i in items),
+            "results": [i.to_dict() for i in items],
+        }
+
+    def _launch_job(
+        self,
+        kind: str,
+        total: int,
+        runner: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_no_active_job()
+            self._job_counter += 1
+            job = _JobState(job_id=f"{kind}_{self._job_counter}", kind=kind, total=total)
+            self._active_job = job
+            self._job_history.insert(0, job)
+            self._job_history = self._job_history[:20]
+
+        def _worker() -> None:
+            try:
+                res = runner(job)
+                job.result = res
+                job.status = "cancelled" if res.get("cancelled") else "completed"
+            except BridgeError as exc:
+                job.error = exc.to_dict()
+                job.status = "error"
+            except Exception as exc:
+                job.error = {"error_type": type(exc).__name__, "message": str(exc)}
+                job.status = "error"
+            finally:
+                job.finished_at = utc_now_iso()
+                self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+        t = threading.Thread(target=_worker, name=f"edsdk-web-{job.job_id}", daemon=True)
+        t.start()
+        self._emit_event({"type": "job_update", "job": job.to_dict()})
+        return {"job": job.to_dict()}
+
+    def start_bracket_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        plan = self._parse_bracket_plan(body)
+        # Preflight synchronously so invalid plans return an immediate 400 refusal!
+        validation = validate_bracket_plan(cam, plan)
+        invalid = [v for v in validation if not v.valid]
+        if invalid:
+            raise RefusalError(
+                f"Bracket preflight failed for {len(invalid)} step(s).",
+                capability="bracket_preflight",
+                details={"validation": [v.to_dict() for v in validation]},
+            )
+
+        def _run(job: _JobState) -> dict[str, Any]:
+            def _prog(cur: int, tot: int, label: str) -> None:
+                job.current = cur
+                job.total = tot
+                job.detail = label
+                self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+            res = run_bracket_sequence(cam, plan, on_progress=_prog, cancel_event=job.cancel_event)
+            for cap in res.captures:
+                self._record_files(cap.files)
+            return res.to_dict()
+
+        return self._launch_job("brackets", len(plan.steps), _run)
+
+    def start_focus_stack_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        save_to = str(body.get("save_to", "host"))
+        out_dir = (
+            self._resolve_capture_subdir(body.get("subdir") or "focus_stack")
+            if save_to in ("host", "both")
+            else None
+        )
+        plan = FocusStackPlan(
+            steps=int(body.get("steps", 5)),
+            direction=str(body.get("direction", "near")),
+            speed=int(body.get("speed", 2)),
+            pulses_per_step=int(body.get("pulses_per_step", 2)),
+            settle_s=float(body.get("settle_s", 0.35)),
+            evf_warmup_s=float(body.get("evf_warmup_s", 0.5)),
+            reset_focus=bool(body.get("reset_focus", True)),
+            force_single_drive=bool(body.get("force_single_drive", True)),
+            save_to=save_to,
+            download_dir=out_dir,
+            mode=str(body.get("mode", "press_shutter_no_af")),
+        )
+
+        def _run(job: _JobState) -> dict[str, Any]:
+            was_lv = self._live_view_active
+            with self._lock:
+                self._live_view_active = True
+            try:
+                def _prog(cur: int, tot: int) -> None:
+                    job.current = cur
+                    job.total = tot
+                    job.detail = f"Focus step {cur}/{tot}"
+                    self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+                res = run_focus_stack(cam, plan, on_progress=_prog, cancel_event=job.cancel_event)
+                for cap in res.captures:
+                    self._record_files(cap.files)
+                return res.to_dict()
+            finally:
+                with self._lock:
+                    self._live_view_active = False
+                if was_lv and cam.is_open:
+                    try:
+                        cam.start_live_view(self._live_view_output)
+                        with self._lock:
+                            self._live_view_active = True
+                    except Exception:
+                        pass
+
+        return self._launch_job("focus_stack", plan.steps, _run)
+
+    def start_interval_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        cam = self._require_session()
+        save_to = str(body.get("save_to", "host"))
+        out_dir = (
+            self._resolve_capture_subdir(body.get("subdir") or "timelapse")
+            if save_to in ("host", "both")
+            else None
+        )
+        plan = IntervalPlan(
+            frames=int(body.get("frames", 5)),
+            interval_s=float(body.get("interval_s", 2.0)),
+            save_to=save_to,
+            download_dir=out_dir,
+            mode=str(body.get("mode", "press_shutter_no_af")),
+            keep_alive_every=int(body.get("keep_alive_every", 5)),
+        )
+
+        def _run(job: _JobState) -> dict[str, Any]:
+            def _prog(cur: int, tot: int) -> None:
+                job.current = cur
+                job.total = tot
+                job.detail = f"Frame {cur}/{tot}"
+                self._emit_event({"type": "job_update", "job": job.to_dict()})
+
+            res = run_intervalometer(cam, plan, on_progress=_prog, cancel_event=job.cancel_event)
+            for cap in res.captures:
+                self._record_files(cap.files)
+            return res.to_dict()
+
+        return self._launch_job("intervalometer", plan.frames, _run)
+
+    def get_job_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_job": self._active_job.to_dict() if self._active_job else None,
+                "history": [j.to_dict() for j in self._job_history[:10]],
+            }
+
+    def cancel_job(self) -> dict[str, Any]:
+        with self._lock:
+            if self._active_job is None or self._active_job.status != "running":
+                return {"cancelled": False, "reason": "no running job"}
+            self._active_job.cancel_event.set()
+            return {"cancelled": True, "job_id": self._active_job.job_id}
+
+    # --- Agent ToolRegistry Explorer ---
+
+    def list_tools(self) -> dict[str, Any]:
+        return {"tools": self._registry.list_tools(include_mutating=True)}
+
+    def dispatch_tool(self, body: dict[str, Any]) -> dict[str, Any]:
+        name = str(body.get("tool", ""))
+        args = body.get("arguments") or {}
+        allow_mutating = bool(body.get("allow_mutating", False))
+        # Temporarily note: ToolRegistry opens its own session on manager if needed;
+        # avoid session contention while a camera session is held open.
+        if self._session is not None and self._session.is_open and name != "list_cameras":
+            raise RefusalError(
+                "Disconnect the interactive web session before running ToolRegistry standalone dispatch, "
+                "or call the interactive /api/* endpoints directly.",
+                capability="tool_session_exclusivity",
+            )
+        return self._registry.dispatch(name, args, allow_mutating=allow_mutating)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._active_job is not None and self._active_job.status == "running":
+                self._active_job.cancel_event.set()
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+
+
+class BridgeHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        controller: BridgeWebController,
+    ) -> None:
+        self.controller = controller
+        super().__init__(server_address, _BridgeRequestHandler)
+
+
+class _BridgeRequestHandler(BaseHTTPRequestHandler):
+    server: BridgeHttpServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return None  # Keep stdout clean for scripts/tests
+
+    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, data: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise RefusalError("JSON request body must be an object.", capability="http_json")
+        return parsed
+
+    def _handle_api_call(self, fn: Any) -> None:
+        try:
+            data = fn()
+            self._send_json({"ok": True, **data})
+        except RefusalError as exc:
+            self._send_json({"ok": False, "error": exc.to_dict()}, status=HTTPStatus.BAD_REQUEST)
+        except BridgeError as exc:
+            self._send_json({"ok": False, "error": exc.to_dict()}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+        except (KeyError, ValueError, json.JSONDecodeError) as exc:
+            self._send_json(
+                {"ok": False, "error": {"error_type": "invalid_request", "message": str(exc)}},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        ctrl = self.server.controller
+
+        if path == "/" or path == "/index.html":
+            html_file = STATIC_DIR / "index.html"
+            self._send_bytes(html_file.read_bytes(), "text/html; charset=utf-8")
+            return
+        if path.startswith("/static/"):
+            rel = path.removeprefix("/static/")
+            candidate = (STATIC_DIR / rel).resolve()
+            try:
+                candidate.relative_to(STATIC_DIR.resolve())
+            except ValueError:
+                self._send_json({"ok": False, "error": {"message": "forbidden"}}, HTTPStatus.FORBIDDEN)
+                return
+            if not candidate.is_file():
+                self._send_json({"ok": False, "error": {"message": "not found"}}, HTTPStatus.NOT_FOUND)
+                return
+            ctype, _ = mimetypes.guess_type(str(candidate))
+            self._send_bytes(candidate.read_bytes(), ctype or "application/octet-stream")
+            return
+
+        if path == "/api/status":
+            self._handle_api_call(ctrl.status)
+        elif path == "/api/cameras":
+            self._handle_api_call(ctrl.list_cameras)
+        elif path == "/api/card/files":
+            self._handle_api_call(ctrl.list_card_files)
+        elif path == "/api/jobs":
+            self._handle_api_call(ctrl.get_job_status)
+        elif path == "/api/tools":
+            self._handle_api_call(ctrl.list_tools)
+        elif path == "/api/liveview/frame":
+            try:
+                jpeg = ctrl.grab_evf_jpeg()
+                self._send_bytes(jpeg, "image/jpeg")
+            except BridgeError as exc:
+                self._send_json({"ok": False, "error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
+        elif path == "/api/liveview/stream":
+            self._stream_mjpeg()
+        elif path == "/api/events":
+            self._stream_sse()
+        elif path == "/api/captures/file":
+            key = qs.get("key", [""])[0]
+            fpath = ctrl.get_capture_file_path(key)
+            if fpath is None:
+                self._send_json({"ok": False, "error": {"message": "capture file not found"}}, HTTPStatus.NOT_FOUND)
+                return
+            ctype, _ = mimetypes.guess_type(str(fpath))
+            self._send_bytes(fpath.read_bytes(), ctype or "application/octet-stream")
+        else:
+            self._send_json({"ok": False, "error": {"message": f"unknown route '{path}'"}}, HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        ctrl = self.server.controller
+
+        if path == "/api/cameras/connect":
+            self._handle_api_call(lambda: ctrl.connect(int(self._read_json_body().get("index", 0))))
+        elif path == "/api/cameras/disconnect":
+            self._handle_api_call(ctrl.disconnect)
+        elif path == "/api/exposure":
+            self._handle_api_call(lambda: ctrl.set_exposure(self._read_json_body()))
+        elif path == "/api/liveview/start":
+            self._handle_api_call(
+                lambda: ctrl.start_live_view(str(self._read_json_body().get("output", "pc")))
+            )
+        elif path == "/api/liveview/stop":
+            self._handle_api_call(ctrl.stop_live_view)
+        elif path == "/api/focus/drive":
+            self._handle_api_call(lambda: ctrl.drive_focus(self._read_json_body()))
+        elif path == "/api/focus/af":
+            self._handle_api_call(ctrl.autofocus)
+        elif path == "/api/focus/point":
+            self._handle_api_call(lambda: ctrl.set_af_point(self._read_json_body()))
+        elif path == "/api/capture/shoot":
+            self._handle_api_call(lambda: ctrl.shoot(self._read_json_body()))
+        elif path == "/api/capture/bulb":
+            self._handle_api_call(lambda: ctrl.bulb_shoot(self._read_json_body()))
+        elif path == "/api/card/download":
+            self._handle_api_call(lambda: ctrl.download_card_files(self._read_json_body()))
+        elif path == "/api/workflows/brackets/generate":
+            self._handle_api_call(lambda: ctrl.generate_brackets(self._read_json_body()))
+        elif path == "/api/workflows/brackets/validate":
+            self._handle_api_call(lambda: ctrl.validate_brackets(self._read_json_body()))
+        elif path == "/api/workflows/brackets/run":
+            self._handle_api_call(lambda: ctrl.start_bracket_job(self._read_json_body()))
+        elif path == "/api/workflows/focus-stack/run":
+            self._handle_api_call(lambda: ctrl.start_focus_stack_job(self._read_json_body()))
+        elif path == "/api/workflows/interval/run":
+            self._handle_api_call(lambda: ctrl.start_interval_job(self._read_json_body()))
+        elif path == "/api/jobs/cancel":
+            self._handle_api_call(ctrl.cancel_job)
+        elif path == "/api/tools/dispatch":
+            self._handle_api_call(lambda: ctrl.dispatch_tool(self._read_json_body()))
+        else:
+            self._send_json({"ok": False, "error": {"message": f"unknown route '{path}'"}}, HTTPStatus.NOT_FOUND)
+
+    def _stream_mjpeg(self) -> None:
+        ctrl = self.server.controller
+        boundary = b"edsdkframe"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        try:
+            while ctrl._live_view_active:
+                try:
+                    jpeg = ctrl.grab_evf_jpeg(retries=2)
+                except BridgeError:
+                    time.sleep(0.15)
+                    continue
+                header = (
+                    b"--"
+                    + boundary
+                    + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpeg)).encode("ascii")
+                    + b"\r\n\r\n"
+                )
+                self.wfile.write(header)
+                self.wfile.write(jpeg)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.05)  # ~20 fps cap
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def _stream_sse(self) -> None:
+        ctrl = self.server.controller
+        q, history = ctrl.subscribe_sse()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            for item in history:
+                self.wfile.write(f"data: {json.dumps(item)}\n\n".encode())
+            self.wfile.flush()
+            while True:
+                try:
+                    item = q.get(timeout=15.0)
+                    self.wfile.write(f"data: {json.dumps(item)}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            ctrl.unsubscribe_sse(q)
+
+
+def create_web_server(
+    manager: CameraManager,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    capture_root: str | Path = "captures",
+) -> BridgeHttpServer:
+    """Create a configured, zero-dependency BridgeHttpServer (call `.serve_forever()`)."""
+    controller = BridgeWebController(manager, capture_root=capture_root)
+    return BridgeHttpServer((host, port), controller)

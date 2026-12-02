@@ -1,0 +1,467 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  connected: false,
+  liveView: false,
+  brackets: [
+    { name: "Under -1EV", iso: "", aperture: "", shutter_speed: "1/250", frames: 1 },
+    { name: "Base 0EV", iso: "", aperture: "", shutter_speed: "1/125", frames: 1 },
+    { name: "Over +1EV", iso: "", aperture: "", shutter_speed: "1/60", frames: 1 },
+  ],
+};
+
+function showAlert(msg, isOk = false) {
+  const bar = $("alert-bar");
+  bar.textContent = msg;
+  bar.classList.remove("hidden", "ok");
+  if (isOk) bar.classList.add("ok");
+  clearTimeout(showAlert._t);
+  showAlert._t = setTimeout(() => bar.classList.add("hidden"), 6000);
+}
+
+async function api(method, path, body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json();
+  if (!data.ok) {
+    const err = data.error || {};
+    const detail = err.details && err.details.allowed ? ` (allowed: ${err.details.allowed.slice(0, 8).join(", ")})` : "";
+    throw new Error((err.message || `HTTP ${resp.status}`) + detail);
+  }
+  return data;
+}
+
+function setControlsEnabled(enabled) {
+  const ids = [
+    "btn-disconnect", "btn-sync", "btn-lv-start", "btn-af",
+    "exp-iso", "exp-av", "exp-tv", "btn-apply-exp",
+    "btn-shoot", "btn-bulb", "btn-brk-gen", "btn-brk-validate", "btn-brk-run",
+    "btn-fs-run", "btn-int-run", "btn-card-list", "btn-card-dl",
+  ];
+  for (const id of ids) $(id).disabled = !enabled;
+  $("btn-lv-stop").disabled = !enabled || !state.liveView;
+  document.querySelectorAll(".focus-btn").forEach((b) => { b.disabled = !enabled || !state.liveView; });
+}
+
+function populateSelect(sel, items, current) {
+  sel.innerHTML = "";
+  const list = items && items.length ? items : (current ? [current] : []);
+  for (const v of list) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = v;
+    if (v === current) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function renderGallery(files) {
+  const el = $("capture-gallery");
+  $("capture-count").textContent = `${files.length} file(s)`;
+  if (!files.length) {
+    el.innerHTML = '<div class="muted">Captured JPEGs and RAW provenance will appear here.</div>';
+    return;
+  }
+  el.innerHTML = "";
+  for (const f of files) {
+    const div = document.createElement("div");
+    div.className = "thumb";
+    const mb = (f.size_bytes / (1024 * 1024)).toFixed(2);
+    if (f.is_jpeg) {
+      const img = document.createElement("img");
+      img.src = `/api/captures/file?key=${encodeURIComponent(f.key)}`;
+      img.alt = f.filename;
+      div.appendChild(img);
+    } else {
+      const box = document.createElement("div");
+      box.className = "raw-box";
+      box.textContent = f.filename.split(".").pop().toUpperCase();
+      div.appendChild(box);
+    }
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.innerHTML = `<strong>${f.filename}</strong><span class="muted">${mb} MB</span><span class="mono muted">${f.sha256.slice(0, 10)}</span>`;
+    div.appendChild(meta);
+    el.appendChild(div);
+  }
+}
+
+function renderJob(job) {
+  const banner = $("job-banner");
+  if (!job) {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+  $("job-title").textContent = `${job.kind} (${job.job_id}) — ${job.status.toUpperCase()}`;
+  const pct = job.total > 0 ? Math.min(100, Math.round((job.current / job.total) * 100)) : 0;
+  $("job-bar").style.width = `${job.status === "completed" ? 100 : pct}%`;
+  $("btn-job-cancel").disabled = job.status !== "running";
+  const errMsg = job.error ? ` ERROR: ${job.error.message}` : "";
+  $("job-detail").textContent = `${job.detail || ""} (${job.current}/${job.total})${errMsg}`;
+}
+
+function applyStatus(data) {
+  state.connected = !!data.connected;
+  state.liveView = !!data.live_view_active;
+  $("conn-dot").classList.toggle("on", state.connected);
+  $("t-root").textContent = data.capture_root || "--";
+
+  if (data.snapshot) {
+    const { info, exposure, capabilities, focus_shift_supported } = data.snapshot;
+    $("model-badge").textContent = info.model;
+    $("t-model").textContent = info.model;
+    $("t-fw").textContent = info.firmware;
+    $("t-body").textContent = info.body_id_masked || "--";
+    $("t-batt").textContent = info.battery_status === "battery" ? `${info.battery_level}%` : info.battery_status.toUpperCase();
+    $("t-mode").textContent = info.ae_mode || "--";
+    $("t-shots").textContent = info.available_shots ?? "--";
+    $("t-fs").textContent = focus_shift_supported ? "Supported" : "Unsupported on body";
+
+    populateSelect($("exp-iso"), capabilities.iso.allowed_display, exposure.iso);
+    populateSelect($("exp-av"), capabilities.aperture.allowed_display, exposure.aperture);
+    populateSelect($("exp-tv"), capabilities.shutter_speed.allowed_display, exposure.shutter_speed);
+  } else {
+    $("model-badge").textContent = "Disconnected";
+    ["t-model", "t-fw", "t-body", "t-batt", "t-mode", "t-shots", "t-fs"].forEach((id) => { $(id).textContent = "--"; });
+  }
+
+  if (state.liveView) {
+    const img = $("lv-img");
+    if (!img.src.includes("/api/liveview/stream")) {
+      img.src = `/api/liveview/stream?ts=${Date.now()}`;
+    }
+    img.classList.remove("hidden");
+    $("lv-placeholder").classList.add("hidden");
+  } else {
+    const img = $("lv-img");
+    img.src = "";
+    img.classList.add("hidden");
+    $("lv-placeholder").classList.remove("hidden");
+  }
+
+  renderGallery(data.recent_captures || []);
+  renderJob(data.active_job);
+  setControlsEnabled(state.connected);
+}
+
+function renderBrackets() {
+  const tbody = $("brk-tbody");
+  tbody.innerHTML = "";
+  state.brackets.forEach((b, idx) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input data-i="${idx}" data-k="name" value="${b.name || ""}"></td>
+      <td><input data-i="${idx}" data-k="iso" value="${b.iso ?? ""}" placeholder="keep"></td>
+      <td><input data-i="${idx}" data-k="aperture" value="${b.aperture ?? ""}" placeholder="keep"></td>
+      <td><input data-i="${idx}" data-k="shutter_speed" value="${b.shutter_speed ?? ""}" placeholder="keep"></td>
+      <td><input data-i="${idx}" data-k="frames" type="number" min="1" value="${b.frames || 1}"></td>
+      <td><button class="btn small danger" data-del="${idx}">&times;</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+  tbody.querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("change", (e) => {
+      const i = Number(e.target.dataset.i);
+      const k = e.target.dataset.k;
+      state.brackets[i][k] = k === "frames" ? Number(e.target.value) : e.target.value;
+    });
+  });
+  tbody.querySelectorAll("button[data-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.brackets.splice(Number(btn.dataset.del), 1);
+      renderBrackets();
+    });
+  });
+}
+
+async function scanCameras() {
+  try {
+    const data = await api("GET", "/api/cameras");
+    const sel = $("camera-select");
+    sel.innerHTML = "";
+    if (!data.cameras.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No Canon cameras found";
+      sel.appendChild(opt);
+    } else {
+      for (const c of data.cameras) {
+        const opt = document.createElement("option");
+        opt.value = String(c.index);
+        opt.textContent = `[${c.index}] ${c.model}`;
+        sel.appendChild(opt);
+      }
+    }
+  } catch (err) {
+    showAlert(err.message);
+  }
+}
+
+async function refreshStatus() {
+  try {
+    const data = await api("GET", "/api/status");
+    applyStatus(data);
+  } catch (err) {
+    showAlert(err.message);
+  }
+}
+
+function appendEventLog(item) {
+  const box = $("event-log");
+  const line = `[${new Date().toLocaleTimeString()}] ${JSON.stringify(item)}\n`;
+  box.textContent = line + box.textContent.slice(0, 8000);
+}
+
+function startSse() {
+  const es = new EventSource("/api/events");
+  es.onmessage = (ev) => {
+    try {
+      const item = JSON.parse(ev.data);
+      appendEventLog(item);
+      if (item.type === "job_update") {
+        renderJob(item.job);
+        if (item.job.status !== "running") refreshStatus();
+      } else if (item.type === "capture") {
+        refreshStatus();
+      }
+    } catch (_e) { /* ignore malformed keepalive */ }
+  };
+}
+
+async function loadTools() {
+  try {
+    const data = await api("GET", "/api/tools");
+    $("tools-json").textContent = JSON.stringify(data.tools, null, 2);
+  } catch (err) {
+    showAlert(err.message);
+  }
+}
+
+function bindEvents() {
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
+      document.querySelectorAll(".tab-pane").forEach((x) => x.classList.remove("active"));
+      t.classList.add("active");
+      $(t.dataset.tab).classList.add("active");
+    });
+  });
+
+  $("btn-refresh").addEventListener("click", scanCameras);
+  $("btn-sync").addEventListener("click", refreshStatus);
+
+  $("btn-connect").addEventListener("click", async () => {
+    try {
+      const idx = Number($("camera-select").value || 0);
+      await api("POST", "/api/cameras/connect", { index: idx });
+      await refreshStatus();
+      showAlert("Camera connected", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-disconnect").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/cameras/disconnect", {});
+      await refreshStatus();
+      showAlert("Camera disconnected", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-lv-start").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/liveview/start", { output: $("lv-output").value });
+      await refreshStatus();
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-lv-stop").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/liveview/stop", {});
+      await refreshStatus();
+    } catch (err) { showAlert(err.message); }
+  });
+
+  document.querySelectorAll(".focus-btn").forEach((b) => {
+    b.addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/focus/drive", {
+          direction: b.dataset.dir,
+          speed: Number(b.dataset.speed),
+          steps: 1,
+        });
+      } catch (err) { showAlert(err.message); }
+    });
+  });
+
+  $("btn-af").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/focus/af", {});
+      showAlert("Autofocus triggered", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("lv-viewport").addEventListener("click", async (ev) => {
+    if (!state.connected || !state.liveView) return;
+    const rect = ev.currentTarget.getBoundingClientRect();
+    const rx = (ev.clientX - rect.left) / rect.width;
+    const ry = (ev.clientY - rect.top) / rect.height;
+    const marker = $("af-marker");
+    marker.style.left = `${rx * 100}%`;
+    marker.style.top = `${ry * 100}%`;
+    marker.classList.remove("hidden");
+    try {
+      await api("POST", "/api/focus/point", { x: Math.round(rx * 1000), y: Math.round(ry * 1000) });
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-apply-exp").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/exposure", {
+        iso: $("exp-iso").value || null,
+        aperture: $("exp-av").value || null,
+        shutter_speed: $("exp-tv").value || null,
+        verify: true,
+      });
+      await refreshStatus();
+      showAlert("Exposure applied and verified", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-shoot").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/capture/shoot", {
+        save_to: $("cap-save-to").value,
+        mode: $("cap-mode").value,
+        subdir: $("cap-subdir").value,
+      });
+      renderGallery(data.recent_captures || []);
+      showAlert(`Captured ${data.capture.files.length} file(s)`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-bulb").addEventListener("click", async () => {
+    try {
+      const sec = Number($("bulb-sec").value || 2);
+      const data = await api("POST", "/api/capture/bulb", {
+        duration_seconds: sec,
+        save_to: $("cap-save-to").value,
+        subdir: $("cap-subdir").value,
+      });
+      renderGallery(data.recent_captures || []);
+      showAlert(`Bulb (${sec}s) captured`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-brk-add").addEventListener("click", () => {
+    state.brackets.push({ name: `Bracket ${state.brackets.length + 1}`, iso: "", aperture: "", shutter_speed: "", frames: 1 });
+    renderBrackets();
+  });
+
+  $("btn-brk-gen").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/workflows/brackets/generate", {
+        count: Number($("brk-count").value),
+        stops_step: Number($("brk-step").value),
+        vary: $("brk-vary").value,
+      });
+      state.brackets = data.steps;
+      renderBrackets();
+      showAlert(`Generated ${state.brackets.length} EV brackets from live camera`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-brk-validate").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/workflows/brackets/validate", {
+        steps: state.brackets,
+        save_to: $("cap-save-to").value,
+      });
+      const lines = data.results.map((r) => `${r.valid ? "OK" : "FAIL"} [${r.step_name}] ${r.issues.join("; ")}`);
+      $("brk-validation").textContent = lines.join(" | ");
+      showAlert(data.all_valid ? "Preflight valid" : "Some brackets failed preflight", data.all_valid);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-brk-run").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/workflows/brackets/run", {
+        steps: state.brackets,
+        save_to: $("cap-save-to").value,
+        mode: $("cap-mode").value,
+      });
+      renderJob(data.job);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-fs-run").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/workflows/focus-stack/run", {
+        steps: Number($("fs-steps").value),
+        direction: $("fs-dir").value,
+        speed: Number($("fs-speed").value),
+        pulses_per_step: Number($("fs-pulses").value),
+        settle_s: Number($("fs-settle").value),
+        reset_focus: $("fs-reset").checked,
+        force_single_drive: $("fs-single").checked,
+        subdir: $("fs-subdir").value,
+        save_to: $("cap-save-to").value,
+      });
+      renderJob(data.job);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-int-run").addEventListener("click", async () => {
+    try {
+      const data = await api("POST", "/api/workflows/interval/run", {
+        frames: Number($("int-frames").value),
+        interval_s: Number($("int-sec").value),
+        subdir: $("int-subdir").value,
+        save_to: $("cap-save-to").value,
+      });
+      renderJob(data.job);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-job-cancel").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/jobs/cancel", {});
+      showAlert("Cancel requested", true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-card-list").addEventListener("click", async () => {
+    try {
+      const data = await api("GET", "/api/card/files");
+      $("card-summary").textContent = `${data.count} file(s) across all volumes`;
+      $("card-list").textContent = data.files
+        .slice(0, 200)
+        .map((f) => `[vol ${f.volume_index}] ${f.folder}/${f.filename} (${(f.size_bytes / 1e6).toFixed(2)} MB)`)
+        .join("\n");
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-card-dl").addEventListener("click", async () => {
+    try {
+      const n = Number($("card-max").value || 5);
+      const data = await api("POST", "/api/card/download", { max_files: n });
+      await refreshStatus();
+      showAlert(`Downloaded ${data.count} file(s) from card`, true);
+    } catch (err) { showAlert(err.message); }
+  });
+
+  $("btn-load-tools").addEventListener("click", loadTools);
+}
+
+window.addEventListener("DOMContentLoaded", async () => {
+  bindEvents();
+  renderBrackets();
+  startSse();
+  await scanCameras();
+  await refreshStatus();
+  await loadTools();
+});

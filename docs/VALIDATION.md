@@ -182,3 +182,47 @@ python -m edsdk_bridge.cli --dll EDSDK/runtime_win64/EDSDK.dll --json get
    - Captured exactly **1 RAW+JPEG pair per step** (`IMG_0001`..`IMG_0005`, 10 files) + exact 16-pulse reverse reset + `post_reset/IMG_0006.{JPG,CR3}` + clean `DriveMode -> 0x4` restore.
    - Visual inspection confirmed the sharp plane of focus stepped progressively closer across the angled blue ruler (`IMG_0001.JPG` -> `IMG_0003.JPG` -> `IMG_0005.JPG`) and returned to the starting focus plane in `post_reset/IMG_0006.JPG`.
    - Folded automatic `DriveMode -> 0x0` (with `finally` restore) into `FocusStackPlan(force_single_drive=True)` and added duplicate Host filename protection (`_unique_dest_path`) in `CameraSession`.
+
+
+---
+
+## 2026-12-01 — Zero-Dependency Browser Studio (`edsdk-bridge web`)
+
+- **Scope added:**
+  - `src/edsdk_bridge/web/` (`server.py`, `static/{index.html,styles.css,app.js}`): zero-dependency stdlib `ThreadingHTTPServer` studio exposing JSON REST `/api/*`, MJPEG Live View (`/api/liveview/stream`), single-frame EVF (`/api/liveview/frame`), SSE camera event stream (`/api/events`), click-to-AF, manual focus jog, capability-driven exposure controls, single/bulb capture with gallery preview + path-traversal guards, background job runner for EV bracketing / focus stacking / intervalometer with cancel, SD card browser + download, and `ToolRegistry` explorer.
+  - `src/edsdk_bridge/cli.py`: added `web` subcommand (`--host`, `--port`, `--capture-dir`, `--open`).
+  - `tests/test_web_server.py`: end-to-end HTTP, MJPEG, workflow job, path-traversal refusal, and zero-handle-leak verification against `FakeEdSdkLibrary`.
+
+### Commands and Measured Output
+
+```bash
+python -u tools/check.py --hardware --require-all
+```
+- `[PASS] ip_hygiene`: 55 candidate files checked, 0 violations
+- `[PASS] ruff`: All checks passed
+- `[PASS] header_parity`: `zip:EDSDK_v13.21.10_Windows.zip -> 58 funcs, 136 errors, 198 constants, 37 enums, 25 structs`
+- `[PASS] unit`: `38 passed in 2.66s`
+- `[PASS] hardware`: `Canon EOS R10 fw=1.4.0 body=***1731 batt=ac shots=151762 mode=Manual exp=ISO 1600 f/4.5 1/100 descs=(iso:27, av:15, tv:56) focus_shift=False card_files=1380`
+- `VERDICT: PASS (5 passed, 0 skipped, 0 failed)`, `rc=0`.
+
+```bash
+node --check src/edsdk_bridge/web/static/app.js
+```
+- `node_check_rc=0`.
+
+```bash
+python -u tools/check.py --control
+```
+- `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`, `rc=0`.
+
+### Live EOS R10 HTTP + MJPEG Smoke Test
+- Started `create_web_server(manager, host="127.0.0.1", port=0)` backed by `EDSDK/runtime_win64/EDSDK.dll` on live `Canon EOS R10 fw=1.4.0 body=***1731`:
+  - `GET /` -> `200`, `12041` bytes
+  - `GET /api/cameras` -> `discovered_cameras=1 model=Canon EOS R10`
+  - `POST /api/cameras/connect` -> `connected=True`
+  - `POST /api/liveview/start` (`{"output": "pc"}`) + `GET /api/liveview/frame` -> `125041` bytes (`valid_jpeg=True`, SOI `0xFFD8` .. EOI `0xFFD9`)
+  - `GET /api/liveview/stream` -> `multipart/x-mixed-replace; boundary=edsdkframe`, `markers=2`, `soi=2`, `126976` bytes
+  - `POST /api/liveview/stop` -> `200`
+  - `GET /api/card/files` -> `card_files_count=1380`
+  - `GET /api/tools` -> `agent_tools=9`
+  - `POST /api/cameras/disconnect` -> `connected=False`, clean shutdown (`WEB_R10_SMOKE: PASS`, `rc=0`).

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from edsdk_bridge.testing import (
     make_r10_profile,
     make_r100_ir_mod_profile,
 )
+from edsdk_bridge.web import create_web_server
 
 
 def _make_manager(args: argparse.Namespace) -> CameraManager:
@@ -88,6 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_evf = sub.add_parser("evf-frame", help="Capture one Live View EVF JPEG frame.")
     p_evf.add_argument("--out", required=True, help="Output JPEG file path.")
 
+    p_web = sub.add_parser("web", help="Launch the zero-dependency local browser studio UI.")
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_web.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_web.add_argument("--capture-dir", default="captures", help="Root folder for saved captures.")
+    p_web.add_argument("--open", action="store_true", help="Open the UI in the default browser.")
+
     return parser
 
 
@@ -105,6 +113,26 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with _make_manager(args) as mgr:
+            if args.command == "web":
+                server = create_web_server(
+                    mgr,
+                    host=args.host,
+                    port=args.port,
+                    capture_root=args.capture_dir,
+                )
+                url = f"http://{args.host}:{server.server_address[1]}/"
+                print(f"edsdk-bridge studio running at {url} (Ctrl+C to stop)", flush=True)
+                if args.open:
+                    webbrowser.open(url)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    server.controller.shutdown()
+                    server.server_close()
+                return 0
+
             if args.command == "list":
                 cams = [c.to_dict() for c in mgr.list_cameras()]
                 _emit({"ok": True, "cameras": cams}, as_json=args.json)
