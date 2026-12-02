@@ -91,15 +91,15 @@ def test_core_evf_zoom_histogram_wb_and_bulb_intervalometer(tmp_path: Path) -> N
 def test_missing_optional_dependency_refuses_loudly(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     real_import = importlib.import_module
 
-    def _fail_rawpy(name: str, package: str | None = None) -> Any:
-        if name == "rawpy":
-            raise ImportError("simulated missing rawpy")
+    def _fail_optional(name: str, package: str | None = None) -> Any:
+        if name in ("numpy", "rawpy"):
+            raise ImportError(f"simulated missing {name}")
         return real_import(name, package)
 
-    monkeypatch.setattr(importlib, "import_module", _fail_rawpy)
+    monkeypatch.setattr(importlib, "import_module", _fail_optional)
     with pytest.raises(RefusalError) as exc:
         prep_ir_raw(tmp_path / "missing.cr3", tmp_path / "out.tif")
-    assert exc.value.capability == "optional_dependency:rawpy"
+    assert exc.value.capability in ("optional_dependency:numpy", "optional_dependency:rawpy")
     assert "edsdk-bridge[imaging]" in str(exc.value)
 
 
