@@ -367,3 +367,20 @@ python -u tools/check.py --control
   - `iso_refusal`: `PASS: refused (iso)`
   - `evf_frame`: `valid_jpeg=True`, `182,799` B
   - `host_shoot` (`EdsCreateFileStream` UTF-8 path on `linux`): transferred `IMG_0001.JPG` (`7,160,600` B) + `IMG_0001.CR3` (`18,274,650` B) with SHA-256 provenance, `hardware: PASS`.
+
+
+---
+
+## 2026-12-07 — Pi Zero 2 W Thin Camera Node & Multi-Camera Studio Hub Foundation
+
+- **Scope added:**
+  - `src/edsdk_bridge/web/server.py` + `static/{index.html,app.js}`: optional Bearer token auth (`Authorization: Bearer` / `?token=`, `hmac.compare_digest`), `GET /api/node/info` (CPU temp, free microSD, arch, uptime, active job), SHA-256-verified `POST /api/captures/ack-delete`, and relative URL routing so the full Studio UI works transparently behind the Hub reverse proxy (`/hub/node/<node_id>/`).
+  - `src/edsdk_bridge/remote/{__init__.py,discovery.py,hub.py}` + `static/{index.html,styles.css,app.js}`: pure-stdlib UDP LAN discovery (`NodeBeaconBroadcaster` / `discover_lan_nodes`), `HubController` + `HubHttpServer`, barrier-synchronized multi-camera capture (`POST /hub/api/fleet/shoot`), SHA-256 verified pull & Pi microSD prune, off-device Hub IR RAW prep, and transparent GET/POST/MJPEG/SSE reverse proxy.
+  - `src/edsdk_bridge/cli.py`: added `edsdk-bridge node` and `edsdk-bridge hub` (`--with-local`, `--node`, `--token`).
+  - `deploy/pi-zero/{99-canon-edsdk.rules,edsdk-node.service,setup_pi_zero.sh}`, `.gitattributes` (LF enforcement), and `docs/PI_ZERO_SETUP.md`.
+  - `tests/test_remote_hub.py`: 4 end-to-end tests covering auth, `ack-delete` mismatch refusal & verified delete, loopback UDP beacon discovery, and 2-node Hub + MJPEG proxy + barrier sync shoot + SHA-256 pull + microSD prune (zero leaked handles).
+- **Verification gates:**
+  - `node --check src/edsdk_bridge/web/static/app.js` & `src/edsdk_bridge/remote/static/app.js`: PASS (`rc=0`).
+  - `python -u tools/check.py --require-all`: `VERDICT: PASS (4 passed, 0 skipped, 0 failed)` (`ip_hygiene`: 74 candidate files, 0 violations; `ruff`: PASS; `header_parity`: PASS; `unit`: `47 passed`).
+  - `python -u tools/check.py --control`: `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`.
+  - `pytest -vv --durations=5 tests/test_remote_hub.py`: `4 passed in 9.24s`.

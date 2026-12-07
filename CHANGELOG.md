@@ -2,6 +2,19 @@
 
 All notable changes to `edsdk-bridge` are documented here.
 
+## [Unreleased]
+
+### Added
+- **Pi Zero 2 W Thin Camera Node (`edsdk-bridge node`)**:
+  - Optional Bearer token protection (`--token` / `EDSDK_NODE_TOKEN`, header or `?token=` query param via `hmac.compare_digest`), node telemetry (`GET /api/node/info` with CPU temperature, microSD free space, arch, uptime, active job), SHA-256 verified file pruning (`POST /api/captures/ack-delete`), `--auto-connect`, and pure-stdlib UDP LAN discovery beacon (`NodeBeaconBroadcaster` on port `48765`).
+  - Converted single-camera Browser Studio UI assets and API URLs to relative paths so the full Studio UI works identically standalone and reverse-proxied under `/hub/node/<node_id>/`.
+- **Multi-Camera Studio Hub (`edsdk-bridge hub`, `src/edsdk_bridge/remote/`)**:
+  - Aggregates multiple remote Pi Zero 2 W nodes (via LAN UDP auto-discovery or explicit URLs/Tailscale) plus an optional embedded local USB camera (`--with-local`), without requiring Canon's EDSDK on the Hub machine.
+  - Fleet Live View grid, per-node telemetry cards, transparent GET/POST/MJPEG/SSE reverse proxy to each node's full Studio UI (injecting Bearer tokens server-side), barrier-synchronized multi-camera shutter (`POST /hub/api/fleet/shoot`), SHA-256 verified pull-and-prune to Hub disk, and off-device `[imaging]` IR RAW prep on the Hub.
+- **Pi Zero 2 W Turnkey Deployment Pack (`deploy/pi-zero/` & `docs/PI_ZERO_SETUP.md`)**:
+  - `99-canon-edsdk.rules`, `edsdk-node.service` (`MemoryMax=256M`), idempotent `setup_pi_zero.sh`, `.gitattributes` enforcing Unix LF endings, and end-to-end headless flashing/OTG/Tailscale guide.
+- **Tests (`tests/test_remote_hub.py`)**: auth, `ack-delete` SHA-256 integrity refusal, loopback UDP discovery, 2-node Hub proxy + MJPEG stream + barrier sync shoot + SHA-256 pull + microSD prune.
+
 ## [1.0.0] - 2026-12-02
 
 First stable cross-platform release, live hardware verified on Windows x64, macOS Apple Silicon (`arm64`), and Linux `x86_64` across Canon EOS R8, EOS R10, and EOS R100 (No-IR).

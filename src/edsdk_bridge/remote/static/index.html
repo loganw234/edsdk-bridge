@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>edsdk-bridge Multi-Camera Hub</title>
+  <link rel="stylesheet" href="static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="hubDot" class="dot"></span>
+      <h1>edsdk-bridge Multi-Camera Hub</h1>
+      <span id="fleetBadge" class="badge">0 / 0 online</span>
+      <span id="imagingBadge" class="badge">Imaging: checking...</span>
+      <span id="captureRootBadge" class="badge mono"></span>
+    </div>
+    <div class="top-actions">
+      <button id="btnDiscover" type="button">Discover LAN Nodes</button>
+      <button id="btnRefresh" type="button">Refresh Fleet</button>
+    </div>
+  </header>
+
+  <div id="alertBanner" class="alert hidden"></div>
+
+  <main class="container">
+    <!-- Node Registry -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Camera Nodes (Pi Zero 2 W / Local / LAN / Tailscale)</h2>
+        <span class="muted small">Nodes stay thin (~40 MB RAM); heavy RAW/IR processing runs here on the Hub.</span>
+      </div>
+      <form id="addNodeForm" class="inline-form">
+        <label class="grow">
+          Node URL
+          <input id="inputNodeUrl" type="text" placeholder="http://pi-cam1.local:8765" required>
+        </label>
+        <label>
+          Friendly Name
+          <input id="inputNodeName" type="text" placeholder="pi-cam1 (optional)">
+        </label>
+        <label>
+          Bearer Token
+          <input id="inputNodeToken" type="password" placeholder="optional">
+        </label>
+        <button type="submit" class="primary">Add Node</button>
+      </form>
+      <div id="discoveredBox" class="discovered-box hidden">
+        <div class="small muted">Discovered on LAN:</div>
+        <div id="discoveredList" class="chip-row"></div>
+      </div>
+    </section>
+
+    <!-- Synchronized Fleet Capture -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Synchronized Multi-Camera Capture</h2>
+        <div class="row">
+          <span id="selectedCountBadge" class="badge">0 selected</span>
+          <button id="btnSelectAll" type="button" class="small-btn">Select Online</button>
+          <button id="btnSelectNone" type="button" class="small-btn">Clear</button>
+        </div>
+      </div>
+      <div class="fleet-controls">
+        <label>
+          Save To
+          <select id="fleetSaveTo">
+            <option value="host" selected>Host (pull via node)</option>
+            <option value="both">Host + Camera SD</option>
+            <option value="camera">Camera SD Only</option>
+          </select>
+        </label>
+        <label>
+          Shutter Mode
+          <select id="fleetMode">
+            <option value="press_shutter_no_af" selected>No AF (fastest sync)</option>
+            <option value="press_shutter">With AF</option>
+            <option value="take_picture">Legacy TakePicture</option>
+          </select>
+        </label>
+        <label>
+          Hub Subfolder
+          <input id="fleetSubdir" type="text" value="fleet_sync">
+        </label>
+        <label>
+          Off-Device IR Prep
+          <select id="fleetIrPreset">
+            <option value="none">None (RAW only)</option>
+          </select>
+        </label>
+        <label>
+          IR Format
+          <select id="fleetIrFormat">
+            <option value="tiff16">16-bit TIFF</option>
+            <option value="jpeg">JPEG</option>
+            <option value="png">PNG</option>
+          </select>
+        </label>
+      </div>
+      <div class="fleet-options-row">
+        <label class="check-label">
+          <input id="chkPullToHub" type="checkbox" checked>
+          Pull to Hub &amp; verify SHA-256
+        </label>
+        <label class="check-label">
+          <input id="chkDeleteFromNode" type="checkbox">
+          Free Pi microSD after SHA-256 verify
+        </label>
+        <button id="btnFleetShoot" type="button" class="primary big-btn">Sync Shoot Selected</button>
+      </div>
+      <div id="syncResultBox" class="sync-results hidden"></div>
+    </section>
+
+    <!-- Fleet Grid -->
+    <section>
+      <div class="section-head">
+        <h2>Fleet Live View &amp; Node Controls</h2>
+        <span class="muted small">Auto-refreshes telemetry every 4 seconds.</span>
+      </div>
+      <div id="fleetGrid" class="fleet-grid">
+        <div class="empty-state">
+          No camera nodes added yet. Start <code>edsdk-bridge node</code> on a Pi Zero 2 W and click
+          <strong>Discover LAN Nodes</strong> or add its URL above.
+        </div>
+      </div>
+    </section>
+
+    <!-- Hub Captures Gallery -->
+    <section class="card captures-section">
+      <div class="card-head">
+        <h2>Hub Pulled &amp; Processed Captures</h2>
+        <span id="captureCountBadge" class="badge">0 files</span>
+      </div>
+      <div id="capturesGrid" class="captures-grid">
+        <div class="muted small">No files pulled to this Hub yet.</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="static/app.js"></script>
+</body>
+</html>

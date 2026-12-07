@@ -27,6 +27,9 @@ Unofficial, cross-platform Python bindings, capability-driven camera control bri
 - **Optional `[imaging]` IR / Full-Spectrum & Astro Toolkit (`src/edsdk_bridge/imaging/`):**
   - Raw-domain linear Bayer WB (bypasses Canon's in-camera WB ceiling for 590nm / 665nm / 720nm / 850nm filters on full-spectrum/No-IR bodies), 6 IR presets, 16-bit TIFF / JPEG / PNG export, batch folder prep, and live EVF false-color / mono / astro-stretch MJPEG transforms.
   - Pure-NumPy standard 16-bit FITS writer (`write_fits_16bit`, `raw_to_fits_16bit`, Siril/PixInsight/DSS ready), EVF sharpness + star HFR scorer, automated `run_focus_sweep()`, histogram-guided `find_flat_exposure()`, and median Master Bias/Dark/Flat session calibration (`calibrate_astro_session`).
+- **Raspberry Pi Zero 2 W Wireless Tether Nodes & Multi-Camera Hub (`edsdk-bridge node` / `edsdk-bridge hub`):**
+  - Run one or more thin, low-RAM (~40 MB, zero-dep) Pi Zero 2 W USB camera nodes over LAN or Tailscale with optional Bearer token auth, UDP LAN auto-discovery, node health telemetry (CPU temp, free microSD), and SHA-256-verified microSD pruning (`ack-delete`).
+  - Aggregate all remote (and optional `--with-local` USB) nodes in the Multi-Camera Studio Hub for live multi-cam viewing, transparent reverse-proxied full Studio control per camera, barrier-synchronized multi-camera shutter triggers, and off-device `[imaging]` IR/Astro RAW processing on the Hub. See [docs/PI_ZERO_SETUP.md](docs/PI_ZERO_SETUP.md) and `deploy/pi-zero/`.
 
 ## Installation
 
@@ -60,6 +63,11 @@ with CameraManager.from_library() as mgr:  # reads EDSDK_PATH, or pass path=...
 # Launch the browser studio (Live View MJPEG, focus slider, exposure/WB, bracketing, focus stack, IR & Astro)
 edsdk-bridge web --open                       # uses EDSDK_PATH (or pass --dll path/to/EDSDK.dll)
 edsdk-bridge --fake-profile r100 web --open   # offline demo mode (no camera or DLL needed)
+
+# Multi-Camera Wireless Tethering (Raspberry Pi Zero 2 W nodes + Central Studio Hub)
+edsdk-bridge node --name pi-cam1 --auto-connect           # on each Pi Zero 2 W (ARM64 libEDSDK.so)
+edsdk-bridge hub --open                                   # on desktop/laptop (no SDK required unless --with-local)
+edsdk-bridge hub --node r8=http://pi-cam1.local:8765 --with-local --open
 
 # Machine-readable CLI (use --fake-profile r8/r10/r100 offline, or --dll / EDSDK_PATH for real hardware)
 edsdk-bridge --json list

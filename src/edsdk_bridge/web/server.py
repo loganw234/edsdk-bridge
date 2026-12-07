@@ -14,9 +14,13 @@ Binds to `127.0.0.1` by default for safety. Zero third-party runtime dependencie
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
+import platform
 import queue
+import shutil
+import socket
 import threading
 import time
 import urllib.parse
@@ -94,10 +98,15 @@ class BridgeWebController:
         manager: CameraManager,
         *,
         capture_root: str | Path = "captures",
+        node_name: str | None = None,
+        auth_token: str | None = None,
     ) -> None:
         self._manager = manager
         self._capture_root = Path(capture_root).expanduser().resolve()
         self._capture_root.mkdir(parents=True, exist_ok=True)
+        self._node_name = (node_name or socket.gethostname() or "edsdk-node").strip()
+        self._auth_token = auth_token.strip() if auth_token and auth_token.strip() else None
+        self._started_monotonic = time.monotonic()
         self._lock = threading.RLock()
 
         self._session: CameraSession | None = None
@@ -249,6 +258,96 @@ class BridgeWebController:
         if p is not None and p.is_file():
             return p
         return None
+
+    def ack_delete_capture(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Delete a stored capture file only after verifying the caller's SHA-256 hash.
+
+        Designed for low-storage Pi Zero 2 W camera nodes: the Hub downloads a `.CR3`,
+        verifies its SHA-256 locally, and calls this endpoint to safely reclaim microSD space.
+        """
+        key = str(body.get("key", "")).strip()
+        expected_sha = str(body.get("sha256", "")).strip().lower()
+        if not key or not expected_sha:
+            raise RefusalError(
+                "ack-delete requires both 'key' and verified 'sha256'.",
+                capability="capture_ack_delete",
+            )
+        with self._lock:
+            p = self._capture_index.get(key)
+            rec = next((c for c in self._recent_captures if c.get("key") == key), None)
+            if p is None or rec is None:
+                raise RefusalError(
+                    f"Capture key '{key}' not found on node.",
+                    capability="capture_ack_delete",
+                    requested=key,
+                )
+            actual_sha = str(rec.get("sha256", "")).lower()
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                raise RefusalError(
+                    "Refusing delete: supplied sha256 does not match node file sha256.",
+                    capability="capture_ack_delete",
+                    requested=expected_sha[:12],
+                )
+            existed = p.is_file()
+            if existed:
+                p.unlink(missing_ok=True)
+            self._capture_index.pop(key, None)
+            self._recent_captures = [c for c in self._recent_captures if c.get("key") != key]
+        return {"deleted": existed, "key": key, "sha256": actual_sha}
+
+    @staticmethod
+    def _read_cpu_temp_c() -> float | None:
+        thermal = Path("/sys/class/thermal/thermal_zone0/temp")
+        try:
+            if thermal.is_file():
+                raw = thermal.read_text(encoding="utf-8").strip()
+                return round(int(raw) / 1000.0, 1)
+        except Exception:
+            pass
+        return None
+
+    def node_info(self) -> dict[str, Any]:
+        """Lightweight node health & telemetry endpoint for Pi Zero / multi-camera Hub polling."""
+        from edsdk_bridge import __version__
+
+        usage = shutil.disk_usage(self._capture_root)
+        with self._lock:
+            connected = self._session is not None and self._session.is_open
+            model = self._session.descriptor.model if connected and self._session is not None else None
+            job_status = self._active_job.status if self._active_job is not None else None
+            job_kind = self._active_job.kind if self._active_job is not None else None
+            cap_count = len(self._recent_captures)
+            live_view = self._live_view_active
+        return {
+            "node_name": self._node_name,
+            "hostname": socket.gethostname(),
+            "platform": platform.system().lower(),
+            "arch": platform.machine().lower(),
+            "version": __version__,
+            "uptime_s": round(time.monotonic() - self._started_monotonic, 1),
+            "disk_free_bytes": int(usage.free),
+            "disk_total_bytes": int(usage.total),
+            "cpu_temp_c": self._read_cpu_temp_c(),
+            "connected": connected,
+            "camera_model": model,
+            "live_view_active": live_view,
+            "active_job_kind": job_kind,
+            "active_job_status": job_status,
+            "recent_capture_count": cap_count,
+            "imaging_ready": imaging_status()["imaging_ready"],
+            "auth_required": self._auth_token is not None,
+        }
+
+    def check_auth(self, auth_header: str | None, query_token: str | None) -> bool:
+        if self._auth_token is None:
+            return True
+        if auth_header and auth_header.startswith("Bearer "):
+            cand = auth_header[7:].strip()
+            if hmac.compare_digest(cand, self._auth_token):
+                return True
+        if query_token and hmac.compare_digest(query_token.strip(), self._auth_token):
+            return True
+        return False
 
     # --- Camera lifecycle & state ---
 
@@ -1085,7 +1184,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(candidate.read_bytes(), ctype or "application/octet-stream")
             return
 
-        if path == "/api/status":
+        if path.startswith("/api/"):
+            q_tok = qs.get("token", [None])[0]
+            if not ctrl.check_auth(self.headers.get("Authorization"), q_tok):
+                self._send_json(
+                    {"ok": False, "error": {"error_type": "unauthorized", "message": "Missing or invalid node bearer token."}},
+                    HTTPStatus.UNAUTHORIZED,
+                )
+                return
+
+        if path == "/api/node/info":
+            self._handle_api_call(ctrl.node_info)
+        elif path == "/api/status":
             self._handle_api_call(ctrl.status)
         elif path == "/api/cameras":
             self._handle_api_call(ctrl.list_cameras)
@@ -1121,7 +1231,17 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
         ctrl = self.server.controller
+
+        if path.startswith("/api/"):
+            q_tok = qs.get("token", [None])[0]
+            if not ctrl.check_auth(self.headers.get("Authorization"), q_tok):
+                self._send_json(
+                    {"ok": False, "error": {"error_type": "unauthorized", "message": "Missing or invalid node bearer token."}},
+                    HTTPStatus.UNAUTHORIZED,
+                )
+                return
 
         if path == "/api/cameras/connect":
             self._handle_api_call(lambda: ctrl.connect(int(self._read_json_body().get("index", 0))))
@@ -1167,6 +1287,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_call(lambda: ctrl.shoot(self._read_json_body()))
         elif path == "/api/capture/bulb":
             self._handle_api_call(lambda: ctrl.bulb_shoot(self._read_json_body()))
+        elif path == "/api/captures/ack-delete":
+            self._handle_api_call(lambda: ctrl.ack_delete_capture(self._read_json_body()))
         elif path == "/api/card/download":
             self._handle_api_call(lambda: ctrl.download_card_files(self._read_json_body()))
         elif path == "/api/workflows/brackets/generate":
@@ -1246,7 +1368,14 @@ def create_web_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     capture_root: str | Path = "captures",
+    node_name: str | None = None,
+    auth_token: str | None = None,
 ) -> BridgeHttpServer:
     """Create a configured, zero-dependency BridgeHttpServer (call `.serve_forever()`)."""
-    controller = BridgeWebController(manager, capture_root=capture_root)
+    controller = BridgeWebController(
+        manager,
+        capture_root=capture_root,
+        node_name=node_name,
+        auth_token=auth_token,
+    )
     return BridgeHttpServer((host, port), controller)

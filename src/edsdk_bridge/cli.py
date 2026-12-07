@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,11 @@ from edsdk_bridge.imaging import (
     imaging_status,
     prep_ir_raw,
     raw_to_fits_16bit,
+)
+from edsdk_bridge.remote import (
+    DEFAULT_BEACON_PORT,
+    NodeBeaconBroadcaster,
+    create_hub_server,
 )
 from edsdk_bridge.testing import (
     FakeEdSdkLibrary,
@@ -103,6 +110,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--capture-dir", default="captures", help="Root folder for saved captures.")
     p_web.add_argument("--open", action="store_true", help="Open the UI in the default browser.")
 
+    p_node = sub.add_parser(
+        "node",
+        help="Run a thin headless USB camera node (ideal for Raspberry Pi Zero 2 W).",
+    )
+    p_node.add_argument("--name", help="Friendly node name (defaults to machine hostname).")
+    p_node.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0 for LAN/Tailscale).")
+    p_node.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_node.add_argument("--capture-dir", default="captures", help="Local buffer folder for captures.")
+    p_node.add_argument(
+        "--token",
+        default=None,
+        help="Optional Bearer token protecting /api/* (defaults to EDSDK_NODE_TOKEN env var).",
+    )
+    p_node.add_argument("--no-announce", action="store_true", help="Disable UDP LAN discovery beacon.")
+    p_node.add_argument(
+        "--beacon-port",
+        type=int,
+        default=DEFAULT_BEACON_PORT,
+        help=f"UDP discovery beacon port (default: {DEFAULT_BEACON_PORT}).",
+    )
+    p_node.add_argument(
+        "--auto-connect",
+        action="store_true",
+        help="Attempt to connect camera at startup (continues cleanly if no camera is attached yet).",
+    )
+
+    p_hub = sub.add_parser(
+        "hub",
+        help="Launch the Multi-Camera Studio Hub aggregating remote Pi Zero / LAN camera nodes.",
+    )
+    p_hub.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_hub.add_argument("--port", type=int, default=8770, help="Bind port (default: 8770).")
+    p_hub.add_argument("--capture-dir", default="hub_captures", help="Hub folder for pulled & processed files.")
+    p_hub.add_argument(
+        "--node",
+        action="append",
+        default=[],
+        help="Pre-register a remote node as URL or NAME=URL (repeatable).",
+    )
+    p_hub.add_argument(
+        "--token",
+        default=None,
+        help="Optional Bearer token applied to pre-registered --node URLs (defaults to EDSDK_NODE_TOKEN).",
+    )
+    p_hub.add_argument(
+        "--with-local",
+        action="store_true",
+        help="Also start an embedded local USB camera node and attach it to the Hub.",
+    )
+    p_hub.add_argument("--open", action="store_true", help="Open the Hub UI in the default browser.")
+
     sub.add_parser("imaging-status", help="Show optional [imaging] dependency availability and IR presets.")
 
     p_ir = sub.add_parser("ir-prep", help="Offline IR / full-spectrum RAW prep (.CR3/.CR2 -> 16-bit TIFF/JPEG/PNG).")
@@ -118,6 +176,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_fits.add_argument("--demosaic", action="store_true", help="Write demosaiced 3-plane RGB FITS instead of raw CFA.")
 
     return parser
+
+
+def _parse_node_spec(spec: str, default_token: str | None) -> dict[str, Any]:
+    raw = spec.strip()
+    if "=" in raw and not raw.startswith(("http://", "https://")):
+        name, url = raw.split("=", 1)
+        return {"name": name.strip(), "url": url.strip(), "token": default_token}
+    return {"url": raw, "token": default_token}
+
+
+def _run_hub(args: argparse.Namespace) -> int:
+    default_token = args.token if args.token is not None else os.environ.get("EDSDK_NODE_TOKEN")
+    initial_nodes = [_parse_node_spec(spec, default_token) for spec in args.node]
+    local_mgr: CameraManager | None = None
+    local_server = None
+    local_thread: threading.Thread | None = None
+
+    try:
+        if args.with_local:
+            local_mgr = _make_manager(args)
+            local_mgr.__enter__()
+            local_server = create_web_server(
+                local_mgr,
+                host="127.0.0.1",
+                port=0,
+                capture_root=Path(args.capture_dir) / "_local_node",
+                node_name="local",
+            )
+            local_port = local_server.server_address[1]
+            local_thread = threading.Thread(
+                target=local_server.serve_forever,
+                name="edsdk-hub-local-node",
+                daemon=True,
+            )
+            local_thread.start()
+            initial_nodes.insert(0, {"node_id": "local", "name": "Local USB", "url": f"http://127.0.0.1:{local_port}"})
+
+        hub_server = create_hub_server(
+            host=args.host,
+            port=args.port,
+            capture_root=args.capture_dir,
+            initial_nodes=initial_nodes,
+        )
+        url = f"http://{args.host}:{hub_server.server_address[1]}/"
+        print(
+            f"edsdk-bridge Multi-Camera Hub running at {url} "
+            f"(nodes={len(initial_nodes)}, Ctrl+C to stop)",
+            flush=True,
+        )
+        if args.open:
+            webbrowser.open(url)
+        try:
+            hub_server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            hub_server.server_close()
+        return 0
+    finally:
+        if local_server is not None:
+            local_server.shutdown()
+            local_server.controller.shutdown()
+            local_server.server_close()
+        if local_thread is not None:
+            local_thread.join(timeout=2.0)
+        if local_mgr is not None:
+            local_mgr.__exit__(None, None, None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -169,6 +294,16 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": False, "error": exc.to_dict()}, as_json=args.json)
             return 1
 
+    if args.command == "hub":
+        try:
+            return _run_hub(args)
+        except BridgeError as exc:
+            _emit({"ok": False, "error": exc.to_dict()}, as_json=args.json)
+            return 1
+        except Exception as exc:
+            _emit({"ok": False, "error": {"error_type": type(exc).__name__, "message": str(exc)}}, as_json=args.json)
+            return 1
+
     try:
         with _make_manager(args) as mgr:
             if args.command == "web":
@@ -187,6 +322,55 @@ def main(argv: list[str] | None = None) -> int:
                 except KeyboardInterrupt:
                     pass
                 finally:
+                    server.controller.shutdown()
+                    server.server_close()
+                return 0
+
+            if args.command == "node":
+                token = args.token if args.token is not None else os.environ.get("EDSDK_NODE_TOKEN")
+                server = create_web_server(
+                    mgr,
+                    host=args.host,
+                    port=args.port,
+                    capture_root=args.capture_dir,
+                    node_name=args.name,
+                    auth_token=token,
+                )
+                if args.auto_connect:
+                    try:
+                        server.controller.connect(args.camera)
+                        info = server.controller.node_info()
+                        print(
+                            f"edsdk-bridge node '{info['node_name']}' auto-connected camera: {info['camera_model']}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"edsdk-bridge node: no camera auto-connected at startup ({exc}); waiting for connection.",
+                            flush=True,
+                        )
+                beacon: NodeBeaconBroadcaster | None = None
+                actual_port = server.server_address[1]
+                if not args.no_announce:
+                    beacon = NodeBeaconBroadcaster(
+                        server.controller.node_info,
+                        http_port=actual_port,
+                        beacon_port=args.beacon_port,
+                    )
+                    beacon.start()
+                auth_state = "token-protected" if token else "open-LAN"
+                print(
+                    f"edsdk-bridge node '{server.controller.node_name}' listening on "
+                    f"http://{args.host}:{actual_port}/ ({auth_state}, beacon={'off' if args.no_announce else args.beacon_port}, Ctrl+C to stop)",
+                    flush=True,
+                )
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    if beacon is not None:
+                        beacon.stop()
                     server.controller.shutdown()
                     server.server_close()
                 return 0

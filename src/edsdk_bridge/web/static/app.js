@@ -29,13 +29,15 @@ function showAlert(msg, isOk = false) {
   showAlert._t = setTimeout(() => bar.classList.add("hidden"), 6000);
 }
 
+const relUrl = (p) => String(p).replace(/^\/+/, "");
+
 async function api(method, path, body = null) {
   const opts = { method, headers: {} };
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const resp = await fetch(path, opts);
+  const resp = await fetch(relUrl(path), opts);
   const data = await resp.json();
   if (!data.ok) {
     const err = data.error || {};
@@ -135,7 +137,7 @@ function renderGallery(files) {
     const mb = (f.size_bytes / (1024 * 1024)).toFixed(2);
     if (f.is_jpeg) {
       const img = document.createElement("img");
-      img.src = `/api/captures/file?key=${encodeURIComponent(f.key)}`;
+      img.src = `api/captures/file?key=${encodeURIComponent(f.key)}`;
       img.alt = f.filename;
       div.appendChild(img);
     } else {
@@ -200,8 +202,8 @@ function applyStatus(data) {
 
   if (state.liveView) {
     const img = $("lv-img");
-    if (!img.src.includes("/api/liveview/stream")) {
-      img.src = `/api/liveview/stream?ts=${Date.now()}`;
+    if (!img.src.includes("api/liveview/stream")) {
+      img.src = `api/liveview/stream?ts=${Date.now()}`;
     }
     img.classList.remove("hidden");
     $("lv-placeholder").classList.add("hidden");
@@ -297,7 +299,7 @@ function appendEventLog(item) {
 }
 
 function startSse() {
-  const es = new EventSource("/api/events");
+  const es = new EventSource("api/events");
   es.onmessage = (ev) => {
     try {
       const item = JSON.parse(ev.data);

@@ -1,0 +1,21 @@
+[Unit]
+Description=edsdk-bridge Thin Canon USB Camera Node (Pi Zero 2 W)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=logan
+Group=plugdev
+WorkingDirectory=/home/logan/edsdk-bridge
+Environment=PYTHONUNBUFFERED=1
+Environment=EDSDK_PATH=/home/logan/edsdk-bridge/EDSDK/ARM64/libEDSDK.so
+# Optional overrides (EDSDK_NODE_TOKEN, EDSDK_PATH, etc.) in /etc/default/edsdk-node
+EnvironmentFile=-/etc/default/edsdk-node
+ExecStart=/home/logan/edsdk-bridge/.venv/bin/edsdk-bridge node --host 0.0.0.0 --port 8765 --capture-dir /home/logan/edsdk-captures --auto-connect
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

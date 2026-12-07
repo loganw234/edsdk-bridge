@@ -1,0 +1,4 @@
+# Allow non-root users in the `plugdev` group to access Canon USB cameras (vendor 04a9)
+# Install to: /etc/udev/rules.d/99-canon-edsdk.rules
+# Then run: sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="04a9", MODE="0660", GROUP="plugdev"

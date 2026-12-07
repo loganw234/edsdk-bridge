@@ -6,4 +6,6 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.sh text eol=lf
+*.service text eol=lf
+*.rules text eol=lf
 *.ps1 text eol=crlf
