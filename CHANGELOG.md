@@ -13,7 +13,11 @@ All notable changes to `edsdk-bridge` are documented here.
   - Fleet Live View grid, per-node telemetry cards, transparent GET/POST/MJPEG/SSE reverse proxy to each node's full Studio UI (injecting Bearer tokens server-side), barrier-synchronized multi-camera shutter (`POST /hub/api/fleet/shoot`), SHA-256 verified pull-and-prune to Hub disk, and off-device `[imaging]` IR RAW prep on the Hub.
 - **Pi Zero 2 W Turnkey Deployment Pack (`deploy/pi-zero/` & `docs/PI_ZERO_SETUP.md`)**:
   - `99-canon-edsdk.rules`, `edsdk-node.service` (`MemoryMax=256M`), idempotent `setup_pi_zero.sh`, `.gitattributes` enforcing Unix LF endings, and end-to-end headless flashing/OTG/Tailscale guide.
-- **Tests (`tests/test_remote_hub.py`)**: auth, `ack-delete` SHA-256 integrity refusal, loopback UDP discovery, 2-node Hub proxy + MJPEG stream + barrier sync shoot + SHA-256 pull + microSD prune.
+- **Multi-Camera Program Switcher & Cross-OS PC/Pi Streaming (`docs/MULTI_CAM_STREAMING.md`)**:
+  - Added `pc_small` / `tft_and_pc_small` (`kEdsEvfOutputDevice_PC_Small = 0x08`) Live View output support, `?fps=` stream pacing (`1..30 fps`), and pure-stdlib JPEG SOF dimension + rolling FPS + OS telemetry in `GET /api/node/info`.
+  - Added Hub Live Program Switcher (`POST /hub/api/program/select`, `GET /hub/api/program/status`, `GET /hub/api/program/frame`, and persistent hot-cutting `GET /hub/api/program/stream` for OBS Studio / OBS Virtual Camera) with Smart Bandwidth Mode (demoting standby nodes to `PC_Small` with automatic fallback) and optional Hub-side 1080p 16:9 scaling (`?width=1920&height=1080&fit=cover`).
+  - Auto-connects local camera 0 cleanly when running `edsdk-bridge hub --with-local` alongside remote Windows/macOS/Linux PC and Pi Zero 2 W nodes.
+- **Tests (`tests/test_remote_hub.py`)**: auth, `ack-delete` SHA-256 integrity refusal, loopback UDP discovery, 2-node Hub proxy + MJPEG stream + barrier sync shoot + SHA-256 pull + microSD prune, and Live Program Switcher + `PC_Small` standby demotion + optional 16:9 scaling.
 
 ## [1.0.0] - 2026-12-02
 

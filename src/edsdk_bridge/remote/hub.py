@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import mimetypes
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +46,70 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _pillow_available() -> bool:
+    try:
+        import PIL.Image  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _scale_program_jpeg(
+    jpeg: bytes,
+    *,
+    width: int,
+    height: int,
+    fit: str = "cover",
+    quality: int = 86,
+) -> bytes:
+    """Optionally upscale/crop a Program JPEG frame (e.g. 1920x1080 16:9) on the Hub."""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RefusalError(
+            "Hub Program scaling (?width=&height=) requires Pillow. "
+            'Install with: pip install "edsdk-bridge[imaging]"',
+            capability="hub_program_scale",
+        ) from exc
+
+    tw = max(160, min(3840, int(width)))
+    th = max(90, min(2160, int(height)))
+    fit_mode = fit.lower().strip()
+    resample = Image.Resampling.BILINEAR
+
+    with Image.open(io.BytesIO(jpeg)) as im:
+        rgb = im.convert("RGB")
+        sw, sh = rgb.size
+        if sw <= 0 or sh <= 0:
+            return jpeg
+        if fit_mode == "contain":
+            scale = min(tw / sw, th / sh)
+            nw = max(1, int(round(sw * scale)))
+            nh = max(1, int(round(sh * scale)))
+            resized = rgb.resize((nw, nh), resample=resample)
+            canvas = Image.new("RGB", (tw, th), (0, 0, 0))
+            canvas.paste(resized, ((tw - nw) // 2, (th - nh) // 2))
+            out_im = canvas
+        else:
+            # Default: "cover" — center-crop to exact target aspect ratio (e.g. 3:2 -> 16:9)
+            src_ratio = sw / sh
+            dst_ratio = tw / th
+            if src_ratio > dst_ratio:
+                crop_w = int(round(sh * dst_ratio))
+                left = max(0, (sw - crop_w) // 2)
+                cropped = rgb.crop((left, 0, left + crop_w, sh))
+            else:
+                crop_h = int(round(sw / dst_ratio))
+                top = max(0, (sh - crop_h) // 2)
+                cropped = rgb.crop((0, top, sw, top + crop_h))
+            out_im = cropped.resize((tw, th), resample=resample)
+
+        buf = io.BytesIO()
+        out_im.save(buf, format="JPEG", quality=max(50, min(95, int(quality))))
+        return buf.getvalue()
 
 
 @dataclass
@@ -79,6 +145,10 @@ class HubController:
         self._nodes: dict[str, HubNodeConfig] = {}
         self._capture_index: dict[str, Path] = {}
         self._recent_captures: list[dict[str, Any]] = []
+        self._program_node_id: str | None = None
+        self._program_auto_quality: bool = True
+        self._program_cuts: int = 0
+        self._program_last_cut_at: str | None = None
 
         if initial_nodes:
             for item in initial_nodes:
@@ -169,8 +239,11 @@ class HubController:
         return {"node": cfg.to_public_dict()}
 
     def remove_node(self, node_id: str) -> dict[str, Any]:
+        clean_id = str(node_id).strip()
         with self._lock:
-            removed = self._nodes.pop(str(node_id).strip(), None)
+            removed = self._nodes.pop(clean_id, None)
+            if removed is not None and self._program_node_id == removed.node_id:
+                self._program_node_id = None
         if removed is None:
             raise RefusalError(f"Node '{node_id}' not found in Hub.", capability="hub_node", requested=node_id)
         return {"removed": removed.node_id}
@@ -280,9 +353,126 @@ class HubController:
             "capture_root": str(self._capture_root),
             "imaging": imaging_status(),
             "ir_presets": [p.to_dict() for p in IR_PRESETS.values()],
+            "program": self.program_status(),
             "nodes": nodes_out,
             "recent_captures": recent,
         }
+
+    # --- Multi-Camera Live Program Switcher (OBS / Virtual Camera Output) ---
+
+    @property
+    def program_node_id(self) -> str | None:
+        with self._lock:
+            return self._program_node_id
+
+    def program_status(self) -> dict[str, Any]:
+        with self._lock:
+            nid = self._program_node_id
+            cfg = self._nodes.get(nid) if nid else None
+            return {
+                "active_node_id": cfg.node_id if cfg else None,
+                "active_node_name": cfg.name if cfg else None,
+                "auto_quality": self._program_auto_quality,
+                "cuts": self._program_cuts,
+                "last_cut_at": self._program_last_cut_at,
+                "scaling_ready": _pillow_available(),
+            }
+
+    def _demote_standby_nodes(self, active_node_id: str) -> None:
+        with self._lock:
+            others = [cfg for nid, cfg in self._nodes.items() if nid != active_node_id]
+        for cfg in others:
+            info = self._node_request_json(cfg, "GET", "/api/node/info", timeout=2.0)
+            if info.get("ok") and info.get("live_view_active") and info.get("live_view_output") == "pc":
+                self._node_request_json(
+                    cfg,
+                    "POST",
+                    "/api/liveview/start",
+                    {"output": "pc_small", "fallback_pc": True},
+                    timeout=3.0,
+                )
+
+    def select_program(
+        self,
+        node_id: str | None,
+        *,
+        auto_quality: bool | None = None,
+        ensure_live_view: bool = True,
+    ) -> dict[str, Any]:
+        """Cut the Hub's persistent Program Output stream to `node_id` (or off-air when None)."""
+        with self._lock:
+            if auto_quality is not None:
+                self._program_auto_quality = bool(auto_quality)
+            use_auto = self._program_auto_quality
+
+        if node_id is None or not str(node_id).strip():
+            with self._lock:
+                self._program_node_id = None
+            return {"program": self.program_status()}
+
+        cfg = self.get_node(str(node_id).strip())
+        if ensure_live_view:
+            resp = self._node_request_json(
+                cfg,
+                "POST",
+                "/api/liveview/start",
+                {"output": "pc"},
+                timeout=8.0,
+            )
+            if not resp.get("ok"):
+                err_msg = (resp.get("error") or {}).get("message", "unable to start Live View on node")
+                raise RefusalError(
+                    f"Cannot cut Program to '{cfg.name}': {err_msg}",
+                    capability="hub_program_select",
+                    requested=cfg.node_id,
+                )
+
+        with self._lock:
+            self._program_node_id = cfg.node_id
+            self._program_cuts += 1
+            self._program_last_cut_at = utc_now_iso()
+
+        if use_auto:
+            threading.Thread(
+                target=self._demote_standby_nodes,
+                args=(cfg.node_id,),
+                name="edsdk-hub-demote-standby",
+                daemon=True,
+            ).start()
+
+        return {"program": self.program_status()}
+
+    def grab_program_jpeg(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        fit: str = "cover",
+        timeout: float = 5.0,
+    ) -> bytes:
+        """Fetch one JPEG frame from the currently active Program camera (optional Hub-side scaling)."""
+        nid = self.program_node_id
+        if not nid:
+            raise RefusalError(
+                "No camera is currently active on Program. Call POST /hub/api/program/select first.",
+                capability="hub_program",
+            )
+        cfg = self.get_node(nid)
+        headers: dict[str, str] = {}
+        if cfg.token:
+            headers["Authorization"] = f"Bearer {cfg.token}"
+        req = urllib.request.Request(f"{cfg.url}/api/liveview/frame", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                jpeg = resp.read()
+        except Exception as exc:
+            raise RefusalError(
+                f"Failed to fetch Program frame from node '{cfg.node_id}': {exc}",
+                capability="hub_program_frame",
+            ) from exc
+        if width and height:
+            return _scale_program_jpeg(jpeg, width=width, height=height, fit=fit)
+        return jpeg
 
     def discover_nodes(self, *, timeout_s: float = 2.0, beacon_port: int = DEFAULT_BEACON_PORT) -> dict[str, Any]:
         discovered = discover_lan_nodes(timeout_s=timeout_s, beacon_port=beacon_port)
@@ -583,6 +773,26 @@ class _HubRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/hub/api/nodes":
             self._handle_api(ctrl.fleet_status)
+        elif path == "/hub/api/program/status":
+            self._handle_api(lambda: {"program": ctrl.program_status()})
+        elif path == "/hub/api/program/frame":
+            w = int(qs["width"][0]) if qs.get("width", [""])[0].isdigit() else None
+            h = int(qs["height"][0]) if qs.get("height", [""])[0].isdigit() else None
+            fit = qs.get("fit", ["cover"])[0]
+            try:
+                jpeg = ctrl.grab_program_jpeg(width=w, height=h, fit=fit)
+                self._send_bytes(jpeg, "image/jpeg")
+            except BridgeError as exc:
+                self._send_json({"ok": False, "error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
+        elif path == "/hub/api/program/stream":
+            try:
+                fps = float(qs.get("fps", ["25"])[0])
+            except ValueError:
+                fps = 25.0
+            w = int(qs["width"][0]) if qs.get("width", [""])[0].isdigit() else None
+            h = int(qs["height"][0]) if qs.get("height", [""])[0].isdigit() else None
+            fit = qs.get("fit", ["cover"])[0]
+            self._stream_program_mjpeg(target_fps=fps, width=w, height=h, fit=fit)
         elif path == "/hub/api/captures/file":
             key = qs.get("key", [""])[0]
             fpath = ctrl.get_capture_file_path(key)
@@ -626,8 +836,66 @@ class _HubRequestHandler(BaseHTTPRequestHandler):
             self._handle_api(lambda: ctrl.fleet_shoot(self._read_json_body()))
         elif path == "/hub/api/nodes/pull-prep":
             self._handle_api(lambda: ctrl.pull_and_prep_capture(self._read_json_body()))
+        elif path == "/hub/api/program/select":
+            body = self._read_json_body()
+            self._handle_api(
+                lambda: ctrl.select_program(
+                    body.get("node_id"),
+                    auto_quality=body.get("auto_quality"),
+                    ensure_live_view=bool(body.get("ensure_live_view", True)),
+                )
+            )
         else:
             self._send_json({"ok": False, "error": {"message": f"unknown route '{path}'"}}, HTTPStatus.NOT_FOUND)
+
+    def _stream_program_mjpeg(
+        self,
+        *,
+        target_fps: float = 25.0,
+        width: int | None = None,
+        height: int | None = None,
+        fit: str = "cover",
+    ) -> None:
+        """Unified persistent MJPEG Program stream for OBS Studio / browser switcher.
+
+        Hot-cuts transparently when `POST /hub/api/program/select` switches cameras
+        without closing the downstream OBS / browser HTTP connection.
+        """
+        ctrl = self.server.controller
+        boundary = b"edsdkprogram"
+        fps_clamped = max(1.0, min(30.0, float(target_fps)))
+        frame_interval = 1.0 / fps_clamped
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        try:
+            while True:
+                t0 = time.monotonic()
+                if not ctrl.program_node_id:
+                    time.sleep(0.15)
+                    continue
+                try:
+                    jpeg = ctrl.grab_program_jpeg(width=width, height=height, fit=fit, timeout=3.0)
+                except BridgeError:
+                    time.sleep(0.15)
+                    continue
+                header = (
+                    b"--"
+                    + boundary
+                    + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpeg)).encode("ascii")
+                    + b"\r\n\r\n"
+                )
+                self.wfile.write(header)
+                self.wfile.write(jpeg)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+                wait_s = frame_interval - (time.monotonic() - t0)
+                if wait_s > 0.002:
+                    time.sleep(wait_s)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
 
 
 def create_hub_server(

@@ -27,9 +27,9 @@ Unofficial, cross-platform Python bindings, capability-driven camera control bri
 - **Optional `[imaging]` IR / Full-Spectrum & Astro Toolkit (`src/edsdk_bridge/imaging/`):**
   - Raw-domain linear Bayer WB (bypasses Canon's in-camera WB ceiling for 590nm / 665nm / 720nm / 850nm filters on full-spectrum/No-IR bodies), 6 IR presets, 16-bit TIFF / JPEG / PNG export, batch folder prep, and live EVF false-color / mono / astro-stretch MJPEG transforms.
   - Pure-NumPy standard 16-bit FITS writer (`write_fits_16bit`, `raw_to_fits_16bit`, Siril/PixInsight/DSS ready), EVF sharpness + star HFR scorer, automated `run_focus_sweep()`, histogram-guided `find_flat_exposure()`, and median Master Bias/Dark/Flat session calibration (`calibrate_astro_session`).
-- **Raspberry Pi Zero 2 W Wireless Tether Nodes & Multi-Camera Hub (`edsdk-bridge node` / `edsdk-bridge hub`):**
-  - Run one or more thin, low-RAM (~40 MB, zero-dep) Pi Zero 2 W USB camera nodes over LAN or Tailscale with optional Bearer token auth, UDP LAN auto-discovery, node health telemetry (CPU temp, free microSD), and SHA-256-verified microSD pruning (`ack-delete`).
-  - Aggregate all remote (and optional `--with-local` USB) nodes in the Multi-Camera Studio Hub for live multi-cam viewing, transparent reverse-proxied full Studio control per camera, barrier-synchronized multi-camera shutter triggers, and off-device `[imaging]` IR/Astro RAW processing on the Hub. See [docs/PI_ZERO_SETUP.md](docs/PI_ZERO_SETUP.md) and `deploy/pi-zero/`.
+- **Multi-Camera Nodes (Windows / macOS / Linux PCs & Pi Zero 2 W) + Live Program Switcher (`edsdk-bridge node` / `edsdk-bridge hub`):**
+  - Turn any mix of Windows PCs, Macs, Linux machines, or 512 MB Raspberry Pi Zero 2 W boards (~35 MiB RSS) into USB camera nodes over LAN/Tailscale with optional Bearer token auth, UDP LAN auto-discovery, node health & EVF resolution/FPS telemetry, and SHA-256 microSD pruning (`ack-delete`).
+  - Aggregate all nodes in one Central Hub with a **subscription-free Multi-Camera Program Switcher** (`/hub/api/program/stream` persistent MJPEG output for **OBS Studio / OBS Virtual Camera**, hot-cutting between cameras, Smart Bandwidth `PC_Small` standby, and optional Hub-side 1080p 16:9 scaling), synchronized multi-camera shutter triggers, proxied full Studio control per camera, and off-device `[imaging]` IR/Astro RAW processing. See [docs/PI_ZERO_SETUP.md](docs/PI_ZERO_SETUP.md) and [docs/MULTI_CAM_STREAMING.md](docs/MULTI_CAM_STREAMING.md).
 
 ## Installation
 

@@ -21,6 +21,7 @@ import platform
 import queue
 import shutil
 import socket
+import struct
 import threading
 import time
 import urllib.parse
@@ -115,6 +116,10 @@ class BridgeWebController:
         self._live_view_output = "pc"
         self._live_view_preview_mode = "none"
         self._live_view_zoom = 1
+        self._evf_width: int | None = None
+        self._evf_height: int | None = None
+        self._evf_fps: float = 0.0
+        self._evf_last_frame_ts: float | None = None
         self._recent_captures: list[dict[str, Any]] = []
         self._capture_index: dict[str, Path] = {}
 
@@ -310,11 +315,43 @@ class BridgeWebController:
             pass
         return None
 
+    @staticmethod
+    def _parse_jpeg_size(jpeg: bytes) -> tuple[int, int] | None:
+        """Read (width, height) from baseline/progressive JPEG SOF marker in pure stdlib."""
+        if len(jpeg) < 4 or jpeg[0] != 0xFF or jpeg[1] != 0xD8:
+            return None
+        i = 2
+        n = len(jpeg)
+        while i + 4 <= n:
+            if jpeg[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and jpeg[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = jpeg[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", jpeg[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3) and seg_len >= 7:
+                h, w = struct.unpack(">HH", jpeg[i + 3 : i + 7])
+                return int(w), int(h)
+            i += seg_len
+        return None
+
     def node_info(self) -> dict[str, Any]:
-        """Lightweight node health & telemetry endpoint for Pi Zero / multi-camera Hub polling."""
+        """Lightweight node health & telemetry endpoint for Pi Zero / PC / multi-camera Hub polling."""
         from edsdk_bridge import __version__
 
         usage = shutil.disk_usage(self._capture_root)
+        sys_name = platform.system().lower()
+        os_label = {"windows": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys_name, sys_name)
         with self._lock:
             connected = self._session is not None and self._session.is_open
             model = self._session.descriptor.model if connected and self._session is not None else None
@@ -322,10 +359,15 @@ class BridgeWebController:
             job_kind = self._active_job.kind if self._active_job is not None else None
             cap_count = len(self._recent_captures)
             live_view = self._live_view_active
+            lv_output = self._live_view_output
+            evf_w = self._evf_width
+            evf_h = self._evf_height
+            evf_fps = round(self._evf_fps, 1) if (live_view and self._evf_last_frame_ts and (time.monotonic() - self._evf_last_frame_ts) < 3.0) else 0.0
         return {
             "node_name": self._node_name,
             "hostname": socket.gethostname(),
-            "platform": platform.system().lower(),
+            "platform": sys_name,
+            "os_label": os_label,
             "arch": platform.machine().lower(),
             "version": __version__,
             "uptime_s": round(time.monotonic() - self._started_monotonic, 1),
@@ -335,6 +377,10 @@ class BridgeWebController:
             "connected": connected,
             "camera_model": model,
             "live_view_active": live_view,
+            "live_view_output": lv_output,
+            "evf_width": evf_w,
+            "evf_height": evf_h,
+            "evf_fps": evf_fps,
             "active_job_kind": job_kind,
             "active_job_status": job_status,
             "recent_capture_count": cap_count,
@@ -439,20 +485,29 @@ class BridgeWebController:
         wb = cam.set_white_balance(mode=str(mode) if mode not in (None, "") else None, color_temperature_k=temp_k)
         return {"white_balance": wb.to_dict()}
 
-    def start_live_view(self, output: str = "pc") -> dict[str, Any]:
+    def start_live_view(self, output: str = "pc", *, fallback_pc: bool = False) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
-        cam.start_live_view(output=output)
+        applied = output
+        try:
+            cam.start_live_view(output=output)
+        except EdSdkError:
+            if fallback_pc and output in ("pc_small", "tft_and_pc_small"):
+                applied = "pc" if output == "pc_small" else "tft_and_pc"
+                cam.start_live_view(output=applied)
+            else:
+                raise
         with self._lock:
             self._live_view_active = True
-            self._live_view_output = output
-        return {"live_view_active": True, "output": output}
+            self._live_view_output = applied
+        return {"live_view_active": True, "output": applied}
 
     def stop_live_view(self) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
         with self._lock:
             self._live_view_active = False
+            self._evf_fps = 0.0
         cam.stop_live_view()
         return {"live_view_active": False}
 
@@ -473,6 +528,17 @@ class BridgeWebController:
                         jpeg = transform_evf_ir_jpeg(jpeg, mode=mode)
                     except RefusalError:
                         self._live_view_preview_mode = "none"
+                dims = self._parse_jpeg_size(jpeg)
+                now = time.monotonic()
+                with self._lock:
+                    if dims is not None:
+                        self._evf_width, self._evf_height = dims
+                    if self._evf_last_frame_ts is not None:
+                        dt = now - self._evf_last_frame_ts
+                        if 0.005 < dt < 5.0:
+                            inst = 1.0 / dt
+                            self._evf_fps = inst if self._evf_fps <= 0.0 else (0.7 * self._evf_fps + 0.3 * inst)
+                    self._evf_last_frame_ts = now
                 return jpeg
             except EdSdkError as exc:
                 if exc.code in (
@@ -1218,7 +1284,11 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             except BridgeError as exc:
                 self._send_json({"ok": False, "error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
         elif path == "/api/liveview/stream":
-            self._stream_mjpeg()
+            try:
+                fps = float(qs.get("fps", ["20"])[0])
+            except ValueError:
+                fps = 20.0
+            self._stream_mjpeg(target_fps=fps)
         elif path == "/api/events":
             self._stream_sse()
         elif path == "/api/captures/file":
@@ -1256,9 +1326,14 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/white-balance":
             self._handle_api_call(lambda: ctrl.set_white_balance(self._read_json_body()))
         elif path == "/api/liveview/start":
-            self._handle_api_call(
-                lambda: ctrl.start_live_view(str(self._read_json_body().get("output", "pc")))
-            )
+            def _start_lv() -> dict[str, Any]:
+                body = self._read_json_body()
+                return ctrl.start_live_view(
+                    str(body.get("output", "pc")),
+                    fallback_pc=bool(body.get("fallback_pc", False)),
+                )
+
+            self._handle_api_call(_start_lv)
         elif path == "/api/liveview/stop":
             self._handle_api_call(ctrl.stop_live_view)
         elif path == "/api/liveview/zoom":
@@ -1312,15 +1387,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": False, "error": {"message": f"unknown route '{path}'"}}, HTTPStatus.NOT_FOUND)
 
-    def _stream_mjpeg(self) -> None:
+    def _stream_mjpeg(self, *, target_fps: float = 20.0) -> None:
         ctrl = self.server.controller
         boundary = b"edsdkframe"
+        fps_clamped = max(1.0, min(30.0, float(target_fps)))
+        frame_interval = 1.0 / fps_clamped
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
         try:
             while ctrl._live_view_active:
+                t0 = time.monotonic()
                 try:
                     jpeg = ctrl.grab_evf_jpeg(retries=2)
                 except BridgeError:
@@ -1337,7 +1415,9 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
-                time.sleep(0.05)  # ~20 fps cap
+                wait_s = frame_interval - (time.monotonic() - t0)
+                if wait_s > 0.002:
+                    time.sleep(wait_s)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 

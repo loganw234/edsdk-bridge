@@ -24,11 +24,50 @@
   <div id="alertBanner" class="alert hidden"></div>
 
   <main class="container">
+    <!-- Live Program Switcher & OBS Output -->
+    <section class="card program-card">
+      <div class="card-head">
+        <div class="row">
+          <h2>Live Program Output (Multi-Cam Switcher / OBS)</h2>
+          <span id="programTally" class="tally-badge">OFF AIR</span>
+        </div>
+        <div class="row">
+          <label class="check-label small">
+            <input id="chkAutoQuality" type="checkbox" checked>
+            Smart Bandwidth (<code>PC_Small</code> standby)
+          </label>
+          <label class="check-label small">
+            <input id="chkUpscale1080" type="checkbox">
+            1080p 16:9 Hub Upscale (OBS URL)
+          </label>
+          <button id="btnProgramOff" type="button" class="small-btn danger" disabled>Cut Off Air</button>
+        </div>
+      </div>
+      <div class="program-grid">
+        <div id="programViewport" class="program-viewport">
+          <div class="node-placeholder">Click <strong>Cut to Program</strong> on any camera card below to go live.</div>
+        </div>
+        <div class="program-sidebar">
+          <div class="small muted">Persistent OBS / Media Source URL (stays connected while hot-cutting cameras):</div>
+          <div class="copy-row">
+            <input id="obsUrlInput" type="text" class="mono grow" readonly value="">
+            <button id="btnCopyObsUrl" type="button" class="primary small-btn">Copy URL</button>
+          </div>
+          <div class="small muted" id="programStatsText">
+            Add this URL once in OBS Studio (<strong>Media Source</strong> → uncheck Local File → paste URL) or enable <strong>OBS Virtual Camera</strong> for Zoom / Teams / Discord with zero subscription fees.
+          </div>
+          <div class="small muted">
+            Mix any combination of <strong>Windows</strong>, <strong>macOS</strong>, <strong>Linux PC</strong>, and <strong>Raspberry Pi Zero 2 W</strong> nodes running <code>edsdk-bridge node</code>.
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Node Registry -->
     <section class="card">
       <div class="card-head">
-        <h2>Camera Nodes (Pi Zero 2 W / Local / LAN / Tailscale)</h2>
-        <span class="muted small">Nodes stay thin (~40 MB RAM); heavy RAW/IR processing runs here on the Hub.</span>
+        <h2>Camera Nodes (Windows / macOS / Linux PCs &amp; Pi Zero 2 W)</h2>
+        <span class="muted small">Any computer or Pi can host USB cameras via <code>edsdk-bridge node</code>; heavy RAW/IR &amp; 1080p scaling run here on the Hub.</span>
       </div>
       <form id="addNodeForm" class="inline-form">
         <label class="grow">

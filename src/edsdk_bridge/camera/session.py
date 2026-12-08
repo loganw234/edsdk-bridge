@@ -123,9 +123,17 @@ _SAVE_TO_MAP: dict[str, int] = {
 _EVF_OUTPUT_MAP: dict[str, int] = {
     "tft": int(EdsEvfOutputDevice.kEdsEvfOutputDevice_TFT),
     "pc": int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC),
+    "pc_small": int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC_Small),
     "tft_and_pc": int(EdsEvfOutputDevice.kEdsEvfOutputDevice_TFT)
     | int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC),
+    "tft_and_pc_small": int(EdsEvfOutputDevice.kEdsEvfOutputDevice_TFT)
+    | int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC_Small),
 }
+
+_PC_EVF_MASK: int = (
+    int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)
+    | int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC_Small)
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -847,7 +855,7 @@ class CameraSession:
                 f"Invalid live view output '{output}'.",
                 capability="evf_output",
                 requested=output,
-                allowed=["pc", "tft_and_pc"],
+                allowed=["pc", "pc_small", "tft_and_pc", "tft_and_pc_small"],
             )
         self.set_property_uint32(PropertyID.Evf_OutputDevice, _EVF_OUTPUT_MAP[key])
 
@@ -974,7 +982,7 @@ class CameraSession:
                 allowed=sorted(_EVF_ZOOM_CODES.keys()),
             )
         evf_dev = self.get_property_uint32(PropertyID.Evf_OutputDevice)
-        if (evf_dev & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+        if (evf_dev & _PC_EVF_MASK) == 0:
             raise RefusalError(
                 "Evf_Zoom requires Live View (Evf_OutputDevice) to include PC output.",
                 capability="evf_live_view",
@@ -1085,7 +1093,7 @@ class CameraSession:
             )
 
         evf_dev = self.get_property_uint32(PropertyID.Evf_OutputDevice)
-        if (evf_dev & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+        if (evf_dev & _PC_EVF_MASK) == 0:
             raise RefusalError(
                 "DriveLensEvf requires Live View (Evf_OutputDevice) to include PC output. "
                 "Call start_live_view() or use `with session.live_view():` first.",
@@ -1119,7 +1127,7 @@ class CameraSession:
                 requested=duration_s,
             )
         evf_dev = self.get_property_uint32(PropertyID.Evf_OutputDevice)
-        if (evf_dev & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+        if (evf_dev & _PC_EVF_MASK) == 0:
             raise RefusalError(
                 "DoEvfAf requires Live View (Evf_OutputDevice) to include PC output. "
                 "Call start_live_view() or use `with session.live_view():` first.",

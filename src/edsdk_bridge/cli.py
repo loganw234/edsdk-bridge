@@ -204,6 +204,10 @@ def _run_hub(args: argparse.Namespace) -> int:
                 capture_root=Path(args.capture_dir) / "_local_node",
                 node_name="local",
             )
+            try:
+                local_server.controller.connect(args.camera)
+            except Exception:
+                pass
             local_port = local_server.server_address[1]
             local_thread = threading.Thread(
                 target=local_server.serve_forever,

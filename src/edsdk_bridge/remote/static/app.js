@@ -7,6 +7,14 @@ const state = {
   recentCaptures: [],
   irPresetsLoaded: false,
   imagingReady: false,
+  program: {
+    active_node_id: null,
+    active_node_name: null,
+    auto_quality: true,
+    cuts: 0,
+    scaling_ready: false,
+  },
+  programStreamAttached: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -68,10 +76,78 @@ function renderIrPresets(presets, imaging) {
   state.irPresetsLoaded = true;
 }
 
+function updateObsUrlDisplay() {
+  const upscale = $("chkUpscale1080").checked && state.program.scaling_ready;
+  const base = `${window.location.origin}/hub/api/program/stream?fps=25`;
+  $("obsUrlInput").value = upscale ? `${base}&width=1920&height=1080&fit=cover` : base;
+}
+
+function renderProgramPanel(program) {
+  state.program = program || state.program;
+  const activeId = state.program.active_node_id;
+  const tally = $("programTally");
+  const vp = $("programViewport");
+  const btnOff = $("btnProgramOff");
+  const chkUpscale = $("chkUpscale1080");
+
+  chkUpscale.disabled = !state.program.scaling_ready;
+  if (!state.program.scaling_ready) chkUpscale.checked = false;
+  $("chkAutoQuality").checked = Boolean(state.program.auto_quality);
+  updateObsUrlDisplay();
+
+  if (activeId) {
+    const activeNode = state.nodes.find((n) => n.node_id === activeId);
+    const info = (activeNode && activeNode.info) || {};
+    const dims = info.evf_width && info.evf_height ? ` · ${info.evf_width}×${info.evf_height}` : "";
+    const fps = info.evf_fps ? ` · ${info.evf_fps} fps` : "";
+    tally.textContent = `● ON AIR: ${state.program.active_node_name || activeId}${dims}${fps}`;
+    tally.classList.add("live");
+    vp.classList.add("live");
+    btnOff.disabled = false;
+    if (!state.programStreamAttached) {
+      vp.innerHTML = `<img id="programImg" alt="Program Output" src="hub/api/program/stream?fps=25&ts=${Date.now()}">`;
+      state.programStreamAttached = true;
+    }
+  } else {
+    tally.textContent = "OFF AIR";
+    tally.classList.remove("live");
+    vp.classList.remove("live");
+    btnOff.disabled = true;
+    if (state.programStreamAttached || !vp.querySelector(".node-placeholder")) {
+      vp.innerHTML = '<div class="node-placeholder">Click <strong>Cut to Program</strong> on any camera card below to go live.</div>';
+      state.programStreamAttached = false;
+    }
+  }
+}
+
+async function cutProgramTo(nodeId) {
+  try {
+    clearAlert();
+    const autoQuality = $("chkAutoQuality").checked;
+    const data = await apiJson("hub/api/program/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node_id: nodeId, auto_quality: autoQuality }),
+    });
+    if (nodeId) {
+      state.liveViewOn.add(nodeId);
+      showAlert(`Program cut to '${data.program.active_node_name || nodeId}'.`, true);
+    } else {
+      showAlert("Program Output cut OFF AIR.", true);
+    }
+    renderProgramPanel(data.program);
+    await refreshFleet();
+  } catch (err) {
+    showAlert(`Program switch failed: ${err.message}`);
+  }
+}
+
 function syncNodeCardContents(card, node) {
   const info = node.info || {};
   const isSelected = state.selectedIds.has(node.node_id);
+  const isOnAir = state.program.active_node_id === node.node_id;
   card.classList.toggle("selected", isSelected);
+  card.classList.toggle("on-air", isOnAir);
 
   const chk = card.querySelector(".node-select-chk");
   if (chk) chk.checked = isSelected;
@@ -102,8 +178,15 @@ function syncNodeCardContents(card, node) {
     pills.push(`<span class="meta-pill mono">${escapeHtml(node.url)}</span>`);
     if (node.has_token) pills.push('<span class="meta-pill">Token Auth</span>');
     if (node.online) {
-      if (info.arch || info.platform) {
-        pills.push(`<span class="meta-pill">${escapeHtml(info.platform || "")} ${escapeHtml(info.arch || "")}</span>`);
+      const osTag = info.os_label || info.platform || "";
+      if (osTag || info.arch) {
+        pills.push(`<span class="meta-pill">${escapeHtml(osTag)} ${escapeHtml(info.arch || "")}</span>`);
+      }
+      if (info.live_view_active) {
+        const res = info.evf_width && info.evf_height ? `${info.evf_width}×${info.evf_height}` : "EVF";
+        const fps = info.evf_fps ? ` ${info.evf_fps}fps` : "";
+        const outTag = info.live_view_output === "pc_small" ? "PC_Small" : "PC";
+        pills.push(`<span class="meta-pill ok">${escapeHtml(res)} · ${outTag}${escapeHtml(fps)}</span>`);
       }
       if (typeof info.cpu_temp_c === "number") {
         const hotClass = info.cpu_temp_c >= 72 ? "hot" : "ok";
@@ -126,8 +209,15 @@ function syncNodeCardContents(card, node) {
     btnConnect.classList.toggle("hidden", !node.online || Boolean(info.connected));
   }
 
+  const btnCut = card.querySelector(".btn-node-cut");
+  if (btnCut) {
+    btnCut.disabled = !node.online || !info.connected;
+    btnCut.classList.toggle("on-air-btn", isOnAir);
+    btnCut.textContent = isOnAir ? "● ON AIR" : "Cut to Program";
+  }
+
   const btnLv = card.querySelector(".btn-node-lv");
-  const lvActive = state.liveViewOn.has(node.node_id);
+  const lvActive = state.liveViewOn.has(node.node_id) || Boolean(info.live_view_active);
   if (btnLv) {
     btnLv.disabled = !node.online || !info.connected;
     btnLv.textContent = lvActive ? "Stop Live View" : "Start Live View";
@@ -138,7 +228,7 @@ function syncNodeCardContents(card, node) {
     const existingImg = vp.querySelector("img");
     if (lvActive && node.online && info.connected) {
       if (!existingImg) {
-        vp.innerHTML = `<img alt="Live View ${escapeHtml(node.name)}" src="hub/node/${encodeURIComponent(node.node_id)}/api/liveview/stream?ts=${Date.now()}">`;
+        vp.innerHTML = `<img alt="Live View ${escapeHtml(node.name)}" src="hub/node/${encodeURIComponent(node.node_id)}/api/liveview/stream?fps=12&ts=${Date.now()}">`;
       }
     } else if (existingImg || vp.children.length === 0) {
       vp.innerHTML = `<div class="node-placeholder">${
@@ -179,11 +269,14 @@ function buildNodeCard(node) {
     <div class="node-meta"></div>
     <div class="node-viewport"></div>
     <div class="node-actions">
+      <button type="button" class="btn-node-cut">Cut to Program</button>
       <button type="button" class="btn-node-connect hidden">Connect Cam 0</button>
       <button type="button" class="btn-node-lv">Start Live View</button>
       <a class="btn-link" target="_blank" rel="noopener" href="hub/node/${encodeURIComponent(node.node_id)}/">Full Studio &#8599;</a>
     </div>
   `;
+
+  card.querySelector(".btn-node-cut").addEventListener("click", () => cutProgramTo(node.node_id));
 
   card.querySelector(".node-select-chk").addEventListener("change", (ev) => {
     if (ev.target.checked) state.selectedIds.add(node.node_id);
@@ -332,6 +425,7 @@ async function refreshFleet() {
     $("captureRootBadge").textContent = data.capture_root || "";
 
     renderIrPresets(data.ir_presets || [], data.imaging);
+    renderProgramPanel(data.program);
     renderFleetGrid(state.nodes);
     renderCaptures(state.recentCaptures);
   } catch (err) {
@@ -475,6 +569,18 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btnDiscover").addEventListener("click", discoverLan);
   $("btnRefresh").addEventListener("click", refreshFleet);
   $("btnFleetShoot").addEventListener("click", runFleetShoot);
+  $("btnProgramOff").addEventListener("click", () => cutProgramTo(null));
+  $("chkUpscale1080").addEventListener("change", updateObsUrlDisplay);
+  $("btnCopyObsUrl").addEventListener("click", async () => {
+    const val = $("obsUrlInput").value;
+    try {
+      await navigator.clipboard.writeText(val);
+      showAlert(`Copied OBS Program URL: ${val}`, true);
+    } catch {
+      $("obsUrlInput").select();
+      showAlert("Highlighted OBS URL — press Ctrl+C to copy.", true);
+    }
+  });
   $("btnSelectAll").addEventListener("click", () => {
     for (const n of state.nodes) {
       if (n.online) state.selectedIds.add(n.node_id);

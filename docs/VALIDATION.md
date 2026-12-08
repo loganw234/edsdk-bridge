@@ -384,3 +384,22 @@ python -u tools/check.py --control
   - `python -u tools/check.py --require-all`: `VERDICT: PASS (4 passed, 0 skipped, 0 failed)` (`ip_hygiene`: 74 candidate files, 0 violations; `ruff`: PASS; `header_parity`: PASS; `unit`: `47 passed`).
   - `python -u tools/check.py --control`: `CONTROLS VERDICT: PASS (5 negative controls verified red on planted faults)`.
   - `pytest -vv --durations=5 tests/test_remote_hub.py`: `4 passed in 9.24s`.
+
+
+---
+
+## 2026-12-07 — Live Raspberry Pi Zero 2 W (`aarch64`) Node Bring-Up & Multi-Cam Program Switcher
+
+- **Hardware verified (`pi-cam1`):** Raspberry Pi Zero 2 W (`Linux 6.18.65+rpt-rpi-v8 aarch64`, Debian GNU/Linux 13 Trixie Lite 64-bit, Python `3.13.5`, 64 GB microSD, 415 MiB RAM + 414 MiB zram swap).
+- **Canon official `ARM64/libEDSDK.so` (`2,977,184` B, `ELF arm64/64-bit`, `sha256=2b590d42cb5bc452`):**
+  - `ldd` resolved every shared library dependency (`libusb-1.0.so.0`, `libudev.so.1`, `libstdc++.so.6`, `libcap.so.2`).
+  - `EdSdkLoader.load()` succeeded with `missing_symbols=()`.
+  - `edsdk-bridge --json list` executed cleanly (`{"ok": true, "cameras": []}` — USB OTG cable pending delivery).
+- **`edsdk-node.service` live measurements on Pi Zero 2 W:**
+  - `active (running)` under `systemd` (`MemoryMax=256M`), measured RSS **`35,612 KB` (`34.8 MiB`)**, leaving `262 MiB` free RAM, CPU temp `42.9–45.1 °C`, `53.2 GB` free microSD.
+  - Live cross-LAN verification from Windows workstation across a hands-free reboot (persistent NetworkManager WPA3 `sae` profile on `SighNetwork`, `avahi-daemon` active, USB Host mode restored):
+    - `GET http://pi-cam1.local:8765/api/node/info` -> `200 OK` (`uptime_s=13.0`).
+    - `discover_lan_nodes()` on Windows -> auto-discovered `http://192.168.0.26:8765` over UDP port `48765`.
+- **Multi-Camera Program Switcher & Cross-OS PC/Pi Nodes added (`docs/MULTI_CAM_STREAMING.md`):**
+  - Audited EDSDK v13.21.10 headers (`EDSDK.h`, `EDSDKTypes.h`): confirmed `EdsDownloadEvfImage` (`Evf_OutputDevice_PC = 0x02` and `PC_Small = 0x08`) is the sole live video path in EDSDK.
+  - Added `pc_small` / `tft_and_pc_small` EVF support, `?fps=` stream pacing, pure-stdlib JPEG SOF dimension + rolling FPS telemetry, Hub Program Switcher (`/hub/api/program/{select,status,frame,stream}`), Smart Bandwidth standby demotion, and optional Hub-side 1080p 16:9 scaling.

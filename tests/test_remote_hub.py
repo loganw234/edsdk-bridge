@@ -342,3 +342,144 @@ def test_cli_node_and_hub_argument_parsing() -> None:
     assert hub_args.command == "hub"
     assert hub_args.with_local is True
     assert hub_args.node == ["r8=http://pi-cam1.local:8765"]
+
+
+def test_hub_program_switcher_pc_small_and_optional_1080p_scaling(tmp_path: Path) -> None:
+    import time
+
+    from edsdk_bridge.web.server import BridgeWebController
+
+    fake1 = FakeEdSdkLibrary([make_r8_profile()])
+    fake2 = FakeEdSdkLibrary([make_r100_ir_mod_profile()])
+    node2_token = "pc-node-secret"
+
+    with CameraManager.from_fake(fake1) as mgr1, CameraManager.from_fake(fake2) as mgr2:
+        node1 = create_web_server(
+            mgr1,
+            host="127.0.0.1",
+            port=0,
+            capture_root=tmp_path / "n1",
+            node_name="pi-r8",
+        )
+        node2 = create_web_server(
+            mgr2,
+            host="127.0.0.1",
+            port=0,
+            capture_root=tmp_path / "n2",
+            node_name="win-r100",
+            auth_token=node2_token,
+        )
+        hub = create_hub_server(
+            host="127.0.0.1",
+            port=0,
+            capture_root=tmp_path / "hub",
+        )
+
+        node1.controller.connect(0)
+        node2.controller.connect(0)
+        url1, t1 = _start_server_thread(node1)
+        url2, t2 = _start_server_thread(node2)
+        hub_url, th = _start_server_thread(hub)
+
+        try:
+            _http_json(hub_url, "/hub/api/nodes/add", "POST", {"url": url1, "name": "pi-r8"})
+            _http_json(
+                hub_url,
+                "/hub/api/nodes/add",
+                "POST",
+                {"url": url2, "name": "win-r100", "token": node2_token},
+            )
+
+            # Before cutting to any camera, /hub/api/program/frame cleanly refuses
+            code, err = _http_json(hub_url, "/hub/api/program/frame")
+            assert code == 400 and err["ok"] is False
+
+            # Cut Program to node 1 (pi-r8) — automatically starts Live View at full PC (96x64)
+            code, sel1 = _http_json(
+                hub_url,
+                "/hub/api/program/select",
+                "POST",
+                {"node_id": "pi-r8", "auto_quality": True},
+            )
+            assert code == 200 and sel1["ok"] is True
+            assert sel1["program"]["active_node_id"] == "pi-r8"
+            assert sel1["program"]["cuts"] == 1
+
+            # Grab native Program frame -> 96x64 valid JPEG
+            with urllib.request.urlopen(f"{hub_url}/hub/api/program/frame", timeout=5.0) as resp:
+                jpg1 = resp.read()
+                assert resp.status == 200
+                assert BridgeWebController._parse_jpeg_size(jpg1) == (96, 64)
+
+            # Verify node_info now reports measured evf_width/evf_height & os_label
+            code, info1 = _http_json(url1, "/api/node/info")
+            assert code == 200
+            assert info1["evf_width"] == 96 and info1["evf_height"] == 64
+            assert info1["live_view_output"] == "pc"
+            assert info1["os_label"] in ("Windows", "macOS", "Linux")
+
+            # Verify persistent Program MJPEG stream works
+            parsed_hub = urllib.parse.urlparse(hub_url)
+            conn = http.client.HTTPConnection(parsed_hub.hostname, parsed_hub.port, timeout=5.0)
+            conn.request("GET", "/hub/api/program/stream?fps=25")
+            sresp = conn.getresponse()
+            assert sresp.status == 200
+            assert "multipart/x-mixed-replace; boundary=edsdkprogram" in (sresp.getheader("Content-Type") or "")
+            chunk = sresp.read(256)
+            assert b"--edsdkprogram" in chunk and b"image/jpeg" in chunk
+            conn.close()
+
+            # Hot-cut Program to token-protected node 2 (win-r100) with auto_quality=True
+            code, sel2 = _http_json(
+                hub_url,
+                "/hub/api/program/select",
+                "POST",
+                {"node_id": "win-r100", "auto_quality": True},
+            )
+            assert code == 200 and sel2["program"]["active_node_id"] == "win-r100"
+            assert sel2["program"]["cuts"] == 2
+
+            # Give background standby demotion thread a brief moment to switch node 1 to pc_small
+            for _ in range(20):
+                _, i1 = _http_json(url1, "/api/node/info")
+                if i1.get("live_view_output") == "pc_small":
+                    break
+                time.sleep(0.05)
+            assert i1["live_view_output"] == "pc_small"
+
+            # Verify node 1 now serves PC_Small (48x32) while active Program node 2 serves full PC (96x64)
+            with urllib.request.urlopen(f"{url1}/api/liveview/frame", timeout=5.0) as resp:
+                assert BridgeWebController._parse_jpeg_size(resp.read()) == (48, 32)
+            with urllib.request.urlopen(f"{hub_url}/hub/api/program/frame", timeout=5.0) as resp:
+                assert BridgeWebController._parse_jpeg_size(resp.read()) == (96, 64)
+
+            # Optional 16:9 Hub-side scaling (runs when Pillow is installed; otherwise refuses cleanly)
+            if sel2["program"]["scaling_ready"]:
+                with urllib.request.urlopen(
+                    f"{hub_url}/hub/api/program/frame?width=320&height=180&fit=cover",
+                    timeout=5.0,
+                ) as resp:
+                    scaled_jpg = resp.read()
+                    assert BridgeWebController._parse_jpeg_size(scaled_jpg) == (320, 180)
+            else:
+                code_sc, err_sc = _http_json(hub_url, "/hub/api/program/frame?width=320&height=180")
+                assert code_sc == 400 and err_sc["ok"] is False
+
+            # Cut Off Air cleanly
+            code, off = _http_json(hub_url, "/hub/api/program/select", "POST", {"node_id": None})
+            assert code == 200 and off["program"]["active_node_id"] is None
+        finally:
+            hub.shutdown()
+            hub.server_close()
+            node1.shutdown()
+            node1.controller.shutdown()
+            node1.server_close()
+            node2.shutdown()
+            node2.controller.shutdown()
+            node2.server_close()
+            th.join(timeout=2.0)
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+    assert fake1.leaked_handles() == {}
+    assert fake2.leaked_handles() == {}

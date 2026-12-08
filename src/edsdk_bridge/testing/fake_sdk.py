@@ -11,6 +11,7 @@ Implements the ctypes-compatible EDSDK call surface with:
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from collections import deque
 from dataclasses import dataclass, field
@@ -577,7 +578,10 @@ class FakeEdSdkLibrary:
             return int(EdsErrorCode.EDS_ERR_OK)
         if cmd == int(CameraCommand.DriveLensEvf):
             evf = cam.properties.get(int(PropertyID.Evf_OutputDevice), 0)
-            if (evf & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+            pc_mask = int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC) | int(
+                EdsEvfOutputDevice.kEdsEvfOutputDevice_PC_Small
+            )
+            if (evf & pc_mask) == 0:
                 return int(EdsErrorCode.EDS_ERR_DEVICE_INVALID)
             p = int(inParam)
             if p >= 0x8000:
@@ -761,6 +765,22 @@ class FakeEdSdkLibrary:
         _deref(outEvfImageRef).value = hid
         return int(EdsErrorCode.EDS_ERR_OK)
 
+    # Minimal valid baseline JPEGs (96x64 for PC, 48x32 for PC_Small) — zero runtime deps.
+    _FAKE_EVF_PC_JPEG = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/"
+        "2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCABAAGADASIAAhEBAxEB/"
+        "8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/"
+        "8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/"
+        "9oADAMBAAIRAxEAPwDlaKKK6jAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigD//2Q=="
+    )
+    _FAKE_EVF_PC_SMALL_JPEG = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/"
+        "2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAgADADASIAAhEBAxEB/"
+        "8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/"
+        "8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/"
+        "9oADAMBAAIRAxEAPwDlaKKK6BhRRRQAUUUUAFFFFABRRRQAUUUUAf/Z"
+    )
+
     def EdsDownloadEvfImage(self, inCameraRef: Any, inEvfImageRef: Any) -> int:
         crec = self._get_handle(inCameraRef, "camera")
         erec = self._get_handle(inEvfImageRef, "evf_image")
@@ -768,12 +788,13 @@ class FakeEdSdkLibrary:
             return int(EdsErrorCode.EDS_ERR_INVALID_HANDLE)
         cam: _CameraState = crec.payload
         evf = cam.properties.get(int(PropertyID.Evf_OutputDevice), 0)
-        if (evf & int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)) == 0:
+        pc_full = int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC)
+        pc_small = int(EdsEvfOutputDevice.kEdsEvfOutputDevice_PC_Small)
+        if (evf & (pc_full | pc_small)) == 0:
             return int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY)
         st, evf_meta = erec.payload
         evf_meta["zoom"] = int(cam.properties.get(int(PropertyID.Evf_Zoom), 1))
-        # Minimal valid JPEG SOI..EOI marker bytes for offline EVF tests
-        st.buffer[:] = b"\xff\xd8\xff\xe0FAKE-EVF-JPEG\xff\xd9"
+        st.buffer[:] = self._FAKE_EVF_PC_JPEG if (evf & pc_full) else self._FAKE_EVF_PC_SMALL_JPEG
         return int(EdsErrorCode.EDS_ERR_OK)
 
     # --- Event Handlers & Pump ---
