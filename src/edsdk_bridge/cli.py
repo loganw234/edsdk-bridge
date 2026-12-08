@@ -184,19 +184,21 @@ def _serve_with_os_pump(server: Any) -> None:
     if sys.platform != "darwin":
         server.serve_forever()
         return
-    from edsdk_bridge.runtime.os_pump import MacRunLoopPump
+    from edsdk_bridge.runtime.os_pump import MacOsRunLoopPump
 
-    pump = MacRunLoopPump()
+    pump = MacOsRunLoopPump(slice_seconds=0.02)
+    pump.on_thread_start()
     t = threading.Thread(target=server.serve_forever, name="edsdk-http-darwin", daemon=True)
     t.start()
     try:
         while t.is_alive():
-            pump.pump(0.02)
+            pump.pump_once()
     except KeyboardInterrupt:
         pass
     finally:
         server.shutdown()
         t.join(timeout=2.0)
+        pump.on_thread_exit()
 
 
 def _parse_node_spec(spec: str, default_token: str | None) -> dict[str, Any]:
