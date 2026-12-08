@@ -102,6 +102,7 @@ class BridgeWebController:
         capture_root: str | Path = "captures",
         node_name: str | None = None,
         auth_token: str | None = None,
+        auto_reconnect_camera: int | None = None,
     ) -> None:
         self._manager = manager
         self._capture_root = Path(capture_root).expanduser().resolve()
@@ -110,6 +111,11 @@ class BridgeWebController:
         self._auth_token = auth_token.strip() if auth_token and auth_token.strip() else None
         self._started_monotonic = time.monotonic()
         self._lock = threading.RLock()
+        self._auto_reconnect_camera = auto_reconnect_camera
+        self._manual_disconnect = False
+        self._want_live_view_on_reconnect = False
+        self._reconnect_stop = threading.Event()
+        self._reconnect_thread: threading.Thread | None = None
 
         self._session: CameraSession | None = None
         self._unsub_events: Any = None
@@ -148,6 +154,74 @@ class BridgeWebController:
         self._focus_note = "Relative step tracker (no absolute lens encoder)"
 
         self._registry = ToolRegistry(manager)
+        if self._auto_reconnect_camera is not None:
+            self._start_reconnect_watcher()
+
+    _DISCONNECT_ERROR_CODES: frozenset[int] = frozenset(
+        {
+            int(EdsErrorCode.EDS_ERR_COMM_DISCONNECTED),
+            int(EdsErrorCode.EDS_ERR_DEVICE_NOT_FOUND),
+            int(EdsErrorCode.EDS_ERR_SESSION_NOT_OPEN),
+            int(EdsErrorCode.EDS_ERR_DEVICE_INVALID),
+        }
+    )
+
+    def _start_reconnect_watcher(self) -> None:
+        if self._reconnect_thread is not None and self._reconnect_thread.is_alive():
+            return
+        self._reconnect_stop.clear()
+        self._reconnect_thread = threading.Thread(
+            target=self._reconnect_loop,
+            name=f"edsdk-reconnect-{self._node_name}",
+            daemon=True,
+        )
+        self._reconnect_thread.start()
+
+    def _reconnect_loop(self) -> None:
+        while not self._reconnect_stop.wait(3.0):
+            if self._manual_disconnect or self._auto_reconnect_camera is None:
+                continue
+            with self._lock:
+                already_open = self._session is not None and self._session.is_open
+            if already_open:
+                continue
+            try:
+                cams = self._manager.list_cameras()
+                if len(cams) <= self._auto_reconnect_camera:
+                    continue
+                self.connect(self._auto_reconnect_camera)
+                if self._want_live_view_on_reconnect:
+                    try:
+                        self.start_live_view(self._live_view_output or "pc")
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+
+    def _force_cleanup_dead_session(self, reason: str = "camera_shutdown") -> None:
+        """Tear down a stale/disconnected camera session cleanly so reconnects succeed."""
+        was_live = self._live_view_active
+        self._live_view_active = False
+        self._stop_evf_pump()
+        with self._lock:
+            if was_live:
+                self._want_live_view_on_reconnect = True
+            self._live_view_active = False
+            self._evf_fps = 0.0
+            if self._unsub_events is not None:
+                try:
+                    self._unsub_events()
+                except Exception:
+                    pass
+                self._unsub_events = None
+            sess = self._session
+            self._session = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        self._emit_event({"type": "status", "connected": False, "reason": reason})
 
     @property
     def node_name(self) -> str:
@@ -208,7 +282,16 @@ class BridgeWebController:
 
     def _on_camera_event(self, event: CameraEvent) -> None:
         if event.kind == "state" and event.name == "Shutdown":
+            was_live = self._live_view_active
             self._live_view_active = False
+            if was_live:
+                self._want_live_view_on_reconnect = True
+            threading.Thread(
+                target=self._force_cleanup_dead_session,
+                args=("camera_shutdown",),
+                name="edsdk-shutdown-cleanup",
+                daemon=True,
+            ).start()
         self._emit_event({"type": "camera_event", "event": event.to_dict()})
 
     def subscribe_sse(self) -> tuple[queue.Queue[dict[str, Any]], list[dict[str, Any]]]:
@@ -413,10 +496,12 @@ class BridgeWebController:
         return {"cameras": cams, "connected": self._session is not None and self._session.is_open}
 
     def connect(self, index: int = 0) -> dict[str, Any]:
+        self._manual_disconnect = False
         with self._lock:
             self._require_no_active_job()
             if self._session is not None:
                 self.disconnect()
+                self._manual_disconnect = False
             session = self._manager.open(index)
             self._session = session
             self._unsub_events = session.subscribe_events(self._on_camera_event)
@@ -427,6 +512,8 @@ class BridgeWebController:
         return {"connected": True, "snapshot": snap, "focus": self._focus_state_dict()}
 
     def disconnect(self) -> dict[str, Any]:
+        self._manual_disconnect = True
+        self._want_live_view_on_reconnect = False
         was_live = self._live_view_active
         self._live_view_active = False
         self._stop_evf_pump()
@@ -572,6 +659,14 @@ class BridgeWebController:
                 # Brief yield so exposure/focus/shutter calls never starve
                 time.sleep(0.002)
             except EdSdkError as exc:
+                if exc.code in self._DISCONNECT_ERROR_CODES:
+                    threading.Thread(
+                        target=self._force_cleanup_dead_session,
+                        args=("comm_disconnected",),
+                        name="edsdk-comm-cleanup",
+                        daemon=True,
+                    ).start()
+                    return
                 if exc.code in (
                     int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY),
                     int(EdsErrorCode.EDS_ERR_DEVICE_BUSY),
@@ -1274,6 +1369,9 @@ class BridgeWebController:
         return self._registry.dispatch(name, args, allow_mutating=allow_mutating)
 
     def shutdown(self) -> None:
+        self._reconnect_stop.set()
+        if self._reconnect_thread is not None and self._reconnect_thread.is_alive():
+            self._reconnect_thread.join(timeout=2.0)
         with self._lock:
             if self._active_job is not None and self._active_job.status == "running":
                 self._active_job.cancel_event.set()
@@ -1341,6 +1439,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **data})
         except RefusalError as exc:
             self._send_json({"ok": False, "error": exc.to_dict()}, status=HTTPStatus.BAD_REQUEST)
+        except EdSdkError as exc:
+            if exc.code in self.server.controller._DISCONNECT_ERROR_CODES:
+                self.server.controller._force_cleanup_dead_session("comm_disconnected")
+            self._send_json({"ok": False, "error": exc.to_dict()}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
         except BridgeError as exc:
             self._send_json({"ok": False, "error": exc.to_dict()}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
         except (KeyError, ValueError, json.JSONDecodeError) as exc:
@@ -1578,6 +1680,7 @@ def create_web_server(
     capture_root: str | Path = "captures",
     node_name: str | None = None,
     auth_token: str | None = None,
+    auto_reconnect_camera: int | None = None,
 ) -> BridgeHttpServer:
     """Create a configured, zero-dependency BridgeHttpServer (call `.serve_forever()`)."""
     controller = BridgeWebController(
@@ -1585,5 +1688,6 @@ def create_web_server(
         capture_root=capture_root,
         node_name=node_name,
         auth_token=auth_token,
+        auto_reconnect_camera=auto_reconnect_camera,
     )
     return BridgeHttpServer((host, port), controller)

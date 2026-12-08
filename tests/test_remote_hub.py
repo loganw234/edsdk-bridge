@@ -483,3 +483,47 @@ def test_hub_program_switcher_pc_small_and_optional_1080p_scaling(tmp_path: Path
 
     assert fake1.leaked_handles() == {}
     assert fake2.leaked_handles() == {}
+
+
+def test_node_shutdown_cleanup_and_auto_reconnect(tmp_path: Path) -> None:
+    import time
+
+    from edsdk_bridge.models import CameraEvent
+
+    fake = FakeEdSdkLibrary([make_r8_profile()])
+    with CameraManager.from_fake(fake) as mgr:
+        server = create_web_server(
+            mgr,
+            host="127.0.0.1",
+            port=0,
+            capture_root=tmp_path / "node_rec",
+            node_name="pi-rec",
+            auto_reconnect_camera=0,
+        )
+        server.controller.connect(0)
+        server.controller.start_live_view("pc")
+        assert server.controller.node_info()["connected"] is True
+        assert server.controller.node_info()["live_view_active"] is True
+
+        # Simulate camera power-off StateEvent.Shutdown -> must tear down stale session cleanly
+        server.controller._on_camera_event(CameraEvent(kind="state", code=0x301, name="Shutdown"))
+        for _ in range(30):
+            if not server.controller.node_info()["connected"]:
+                break
+            time.sleep(0.05)
+        assert server.controller.node_info()["connected"] is False
+
+        # Watcher should automatically reconnect camera 0 and resume Live View within ~3.5s
+        for _ in range(80):
+            info = server.controller.node_info()
+            if info["connected"] and info["live_view_active"]:
+                break
+            time.sleep(0.1)
+        info = server.controller.node_info()
+        assert info["connected"] is True
+        assert info["live_view_active"] is True
+
+        server.controller.shutdown()
+        server.server_close()
+
+    assert fake.leaked_handles() == {}

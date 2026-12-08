@@ -362,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                     capture_root=args.capture_dir,
                     node_name=args.name,
                     auth_token=token,
+                    auto_reconnect_camera=args.camera if args.auto_connect else None,
                 )
                 if args.auto_connect:
                     try:
