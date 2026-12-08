@@ -25,6 +25,7 @@ import struct
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -120,6 +121,12 @@ class BridgeWebController:
         self._evf_height: int | None = None
         self._evf_fps: float = 0.0
         self._evf_last_frame_ts: float | None = None
+        self._evf_cond = threading.Condition()
+        self._evf_latest_jpeg: bytes | None = None
+        self._evf_latest_seq: int = 0
+        self._evf_pump_stop = threading.Event()
+        self._evf_pump_pause_count: int = 0
+        self._evf_pump_thread: threading.Thread | None = None
         self._recent_captures: list[dict[str, Any]] = []
         self._capture_index: dict[str, Path] = {}
 
@@ -420,9 +427,11 @@ class BridgeWebController:
         return {"connected": True, "snapshot": snap, "focus": self._focus_state_dict()}
 
     def disconnect(self) -> dict[str, Any]:
+        was_live = self._live_view_active
+        self._live_view_active = False
+        self._stop_evf_pump()
         with self._lock:
             self._require_no_active_job()
-            was_live = self._live_view_active
             self._live_view_active = False
             if self._unsub_events is not None:
                 try:
@@ -485,21 +494,131 @@ class BridgeWebController:
         wb = cam.set_white_balance(mode=str(mode) if mode not in (None, "") else None, color_temperature_k=temp_k)
         return {"white_balance": wb.to_dict()}
 
+    @contextmanager
+    def _pause_evf_pump(self) -> Any:
+        with self._evf_cond:
+            self._evf_pump_pause_count += 1
+        try:
+            yield
+        finally:
+            with self._evf_cond:
+                self._evf_pump_pause_count = max(0, self._evf_pump_pause_count - 1)
+                self._evf_cond.notify_all()
+
+    def _start_evf_pump(self) -> None:
+        with self._evf_cond:
+            self._evf_latest_jpeg = None
+            self._evf_pump_stop.clear()
+            if self._evf_pump_thread is not None and self._evf_pump_thread.is_alive():
+                self._evf_cond.notify_all()
+                return
+            t = threading.Thread(
+                target=self._evf_pump_loop,
+                name=f"edsdk-evf-pump-{self._node_name}",
+                daemon=True,
+            )
+            self._evf_pump_thread = t
+            t.start()
+
+    def _stop_evf_pump(self) -> None:
+        self._evf_pump_stop.set()
+        with self._evf_cond:
+            t = self._evf_pump_thread
+            self._evf_pump_thread = None
+            self._evf_latest_jpeg = None
+            self._evf_cond.notify_all()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def _grab_evf_once(self) -> bytes:
+        cam = self._require_session()
+        jpeg = cam.capture_evf_frame().jpeg_bytes
+        mode = self._live_view_preview_mode
+        if mode and mode != "none":
+            try:
+                jpeg = transform_evf_ir_jpeg(jpeg, mode=mode)
+            except RefusalError:
+                self._live_view_preview_mode = "none"
+        return jpeg
+
+    def _publish_evf_frame(self, jpeg: bytes) -> None:
+        dims = self._parse_jpeg_size(jpeg)
+        now = time.monotonic()
+        with self._lock:
+            if dims is not None:
+                self._evf_width, self._evf_height = dims
+            if self._evf_last_frame_ts is not None:
+                dt = now - self._evf_last_frame_ts
+                if 0.005 < dt < 5.0:
+                    inst = 1.0 / dt
+                    self._evf_fps = inst if self._evf_fps <= 0.0 else (0.7 * self._evf_fps + 0.3 * inst)
+            self._evf_last_frame_ts = now
+        with self._evf_cond:
+            self._evf_latest_jpeg = jpeg
+            self._evf_latest_seq += 1
+            self._evf_cond.notify_all()
+
+    def _evf_pump_loop(self) -> None:
+        """Single-producer EVF broadcaster eliminating multi-client EdSdkActor contention."""
+        while not self._evf_pump_stop.is_set() and self._live_view_active:
+            if self._evf_pump_pause_count > 0 or (
+                self._active_job is not None and self._active_job.status == "running"
+            ):
+                time.sleep(0.02)
+                continue
+            try:
+                jpeg = self._grab_evf_once()
+                self._publish_evf_frame(jpeg)
+                # Brief yield so exposure/focus/shutter calls never starve
+                time.sleep(0.002)
+            except EdSdkError as exc:
+                if exc.code in (
+                    int(EdsErrorCode.EDS_ERR_OBJECT_NOTREADY),
+                    int(EdsErrorCode.EDS_ERR_DEVICE_BUSY),
+                ):
+                    time.sleep(0.008)
+                    continue
+                time.sleep(0.05)
+            except BridgeError:
+                time.sleep(0.05)
+            except Exception:
+                time.sleep(0.05)
+
+    def wait_next_evf_jpeg(self, last_seq: int, *, timeout: float = 1.0) -> tuple[int, bytes] | None:
+        """Wait for the next broadcast EVF frame strictly newer than `last_seq`."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._evf_cond:
+            while self._live_view_active and (
+                self._evf_latest_jpeg is None or self._evf_latest_seq == last_seq
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._evf_cond.wait(timeout=rem)
+            if not self._live_view_active or self._evf_latest_jpeg is None:
+                return None
+            return self._evf_latest_seq, self._evf_latest_jpeg
+
     def start_live_view(self, output: str = "pc", *, fallback_pc: bool = False) -> dict[str, Any]:
         self._require_no_active_job()
         cam = self._require_session()
         applied = output
-        try:
-            cam.start_live_view(output=output)
-        except EdSdkError:
-            if fallback_pc and output in ("pc_small", "tft_and_pc_small"):
-                applied = "pc" if output == "pc_small" else "tft_and_pc"
-                cam.start_live_view(output=applied)
-            else:
-                raise
-        with self._lock:
-            self._live_view_active = True
-            self._live_view_output = applied
+        with self._pause_evf_pump():
+            try:
+                cam.start_live_view(output=output)
+            except EdSdkError:
+                if fallback_pc and output in ("pc_small", "tft_and_pc_small"):
+                    applied = "pc" if output == "pc_small" else "tft_and_pc"
+                    cam.start_live_view(output=applied)
+                else:
+                    raise
+            with self._lock:
+                self._live_view_active = True
+                self._live_view_output = applied
+                self._evf_last_frame_ts = None
+            with self._evf_cond:
+                self._evf_latest_jpeg = None
+        self._start_evf_pump()
         return {"live_view_active": True, "output": applied}
 
     def stop_live_view(self) -> dict[str, Any]:
@@ -508,37 +627,36 @@ class BridgeWebController:
         with self._lock:
             self._live_view_active = False
             self._evf_fps = 0.0
+        self._stop_evf_pump()
         cam.stop_live_view()
         return {"live_view_active": False}
 
     def grab_evf_jpeg(self, *, retries: int = 8) -> bytes:
-        cam = self._require_session()
+        self._require_session()
         if not self._live_view_active:
             raise RefusalError(
                 "Live View is not active. Call POST /api/liveview/start first.",
                 capability="evf_live_view",
             )
+        # Fast path: serve latest frame from single-producer EVF broadcaster (zero contention!)
+        with self._evf_cond:
+            if (
+                self._evf_latest_jpeg is not None
+                and self._evf_last_frame_ts is not None
+                and (time.monotonic() - self._evf_last_frame_ts) < 0.5
+            ):
+                return self._evf_latest_jpeg
+            pump_alive = self._evf_pump_thread is not None and self._evf_pump_thread.is_alive()
+        if pump_alive:
+            res = self.wait_next_evf_jpeg(0, timeout=1.5)
+            if res is not None:
+                return res[1]
+
         last_err: Exception | None = None
         for _ in range(max(1, retries)):
             try:
-                jpeg = cam.capture_evf_frame().jpeg_bytes
-                mode = self._live_view_preview_mode
-                if mode and mode != "none":
-                    try:
-                        jpeg = transform_evf_ir_jpeg(jpeg, mode=mode)
-                    except RefusalError:
-                        self._live_view_preview_mode = "none"
-                dims = self._parse_jpeg_size(jpeg)
-                now = time.monotonic()
-                with self._lock:
-                    if dims is not None:
-                        self._evf_width, self._evf_height = dims
-                    if self._evf_last_frame_ts is not None:
-                        dt = now - self._evf_last_frame_ts
-                        if 0.005 < dt < 5.0:
-                            inst = 1.0 / dt
-                            self._evf_fps = inst if self._evf_fps <= 0.0 else (0.7 * self._evf_fps + 0.3 * inst)
-                    self._evf_last_frame_ts = now
+                jpeg = self._grab_evf_once()
+                self._publish_evf_frame(jpeg)
                 return jpeg
             except EdSdkError as exc:
                 if exc.code in (
@@ -546,7 +664,7 @@ class BridgeWebController:
                     int(EdsErrorCode.EDS_ERR_DEVICE_BUSY),
                 ):
                     last_err = exc
-                    time.sleep(0.1)
+                    time.sleep(0.015)
                     continue
                 raise
         if last_err is not None:
@@ -675,7 +793,8 @@ class BridgeWebController:
         save_to = str(body.get("save_to", "host"))
         mode = str(body.get("mode", "press_shutter_no_af"))
         out_dir = self._resolve_capture_subdir(body.get("subdir")) if save_to in ("host", "both") else None
-        res = cam.shoot(save_to=save_to, download_dir=out_dir, mode=mode)
+        with self._pause_evf_pump():
+            res = cam.shoot(save_to=save_to, download_dir=out_dir, mode=mode)
         self._record_files(res.files)
         self._emit_event({"type": "capture", "capture": res.to_dict()})
         return {"capture": res.to_dict(), "recent_captures": list(self._recent_captures[:24])}
@@ -686,7 +805,8 @@ class BridgeWebController:
         duration = float(body.get("duration_seconds", 2.0))
         save_to = str(body.get("save_to", "host"))
         out_dir = self._resolve_capture_subdir(body.get("subdir")) if save_to in ("host", "both") else None
-        res = cam.bulb_shoot(duration, save_to=save_to, download_dir=out_dir)
+        with self._pause_evf_pump():
+            res = cam.bulb_shoot(duration, save_to=save_to, download_dir=out_dir)
         self._record_files(res.files)
         self._emit_event({"type": "capture", "capture": res.to_dict()})
         return {"capture": res.to_dict(), "recent_captures": list(self._recent_captures[:24])}
@@ -1396,14 +1516,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
+        last_seq = 0
+        last_sent = 0.0
         try:
             while ctrl._live_view_active:
-                t0 = time.monotonic()
-                try:
-                    jpeg = ctrl.grab_evf_jpeg(retries=2)
-                except BridgeError:
-                    time.sleep(0.15)
+                res = ctrl.wait_next_evf_jpeg(last_seq, timeout=1.0)
+                if res is None:
                     continue
+                seq, jpeg = res
+                now = time.monotonic()
+                if last_sent > 0.0 and (now - last_sent) < frame_interval * 0.92:
+                    # Drop intermediate frames smoothly to honor requested target_fps
+                    last_seq = seq
+                    continue
+                last_seq = seq
+                last_sent = now
                 header = (
                     b"--"
                     + boundary
@@ -1415,9 +1542,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
-                wait_s = frame_interval - (time.monotonic() - t0)
-                if wait_s > 0.002:
-                    time.sleep(wait_s)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 

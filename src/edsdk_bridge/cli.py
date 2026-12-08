@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import webbrowser
 from pathlib import Path
@@ -178,6 +179,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _serve_with_os_pump(server: Any) -> None:
+    """Run HTTP server while keeping macOS main-thread CFRunLoop alive for ptpcamerad."""
+    if sys.platform != "darwin":
+        server.serve_forever()
+        return
+    from edsdk_bridge.runtime.os_pump import MacRunLoopPump
+
+    pump = MacRunLoopPump()
+    t = threading.Thread(target=server.serve_forever, name="edsdk-http-darwin", daemon=True)
+    t.start()
+    try:
+        while t.is_alive():
+            pump.pump(0.02)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        t.join(timeout=2.0)
+
+
 def _parse_node_spec(spec: str, default_token: str | None) -> dict[str, Any]:
     raw = spec.strip()
     if "=" in raw and not raw.startswith(("http://", "https://")):
@@ -322,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.open:
                     webbrowser.open(url)
                 try:
-                    server.serve_forever()
+                    _serve_with_os_pump(server)
                 except KeyboardInterrupt:
                     pass
                 finally:
@@ -369,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 try:
-                    server.serve_forever()
+                    _serve_with_os_pump(server)
                 except KeyboardInterrupt:
                     pass
                 finally:

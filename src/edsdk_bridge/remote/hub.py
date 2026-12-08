@@ -848,6 +848,33 @@ class _HubRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": False, "error": {"message": f"unknown route '{path}'"}}, HTTPStatus.NOT_FOUND)
 
+    @staticmethod
+    def _read_one_mjpeg_frame(resp: http.client.HTTPResponse) -> bytes | None:
+        """Read one complete JPEG part from a persistent upstream multipart MJPEG stream."""
+        content_length: int | None = None
+        # Scan multipart headers until blank line
+        for _ in range(32):
+            line = resp.readline(4096)
+            if not line:
+                return None
+            low = line.strip().lower()
+            if low.startswith(b"content-length:"):
+                try:
+                    content_length = int(low.split(b":", 1)[1].strip())
+                except ValueError:
+                    content_length = None
+            elif low == b"" and content_length is not None:
+                break
+        if content_length is None or content_length <= 0 or content_length > 20_000_000:
+            return None
+        buf = bytearray()
+        while len(buf) < content_length:
+            chunk = resp.read(content_length - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
     def _stream_program_mjpeg(
         self,
         *,
@@ -858,28 +885,109 @@ class _HubRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         """Unified persistent MJPEG Program stream for OBS Studio / browser switcher.
 
-        Hot-cuts transparently when `POST /hub/api/program/select` switches cameras
-        without closing the downstream OBS / browser HTTP connection.
+        Maintains ONE persistent upstream TCP stream to the active Program node (no
+        per-frame TCP handshake churn) and hot-cuts transparently when
+        `POST /hub/api/program/select` switches cameras without closing OBS's connection.
         """
+        import socket as _socket
+
         ctrl = self.server.controller
         boundary = b"edsdkprogram"
         fps_clamped = max(1.0, min(30.0, float(target_fps)))
-        frame_interval = 1.0 / fps_clamped
+        try:
+            self.connection.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
+
+        current_node_id: str | None = None
+        upstream_conn: http.client.HTTPConnection | None = None
+        upstream_resp: http.client.HTTPResponse | None = None
+
+        def _close_upstream() -> None:
+            nonlocal upstream_conn, upstream_resp, current_node_id
+            if upstream_conn is not None:
+                try:
+                    upstream_conn.close()
+                except Exception:
+                    pass
+            upstream_conn = None
+            upstream_resp = None
+            current_node_id = None
+
         try:
             while True:
-                t0 = time.monotonic()
-                if not ctrl.program_node_id:
-                    time.sleep(0.15)
+                target_id = ctrl.program_node_id
+                if not target_id:
+                    _close_upstream()
+                    time.sleep(0.1)
                     continue
+
+                # Hot-cut: open a single persistent upstream MJPEG stream when target changes
+                if target_id != current_node_id or upstream_resp is None:
+                    _close_upstream()
+                    try:
+                        cfg = ctrl.get_node(target_id)
+                        parsed = urllib.parse.urlparse(cfg.url)
+                        conn_cls = (
+                            http.client.HTTPSConnection
+                            if parsed.scheme == "https"
+                            else http.client.HTTPConnection
+                        )
+                        upstream_conn = conn_cls(
+                            parsed.hostname or "127.0.0.1",
+                            parsed.port or (443 if parsed.scheme == "https" else 80),
+                            timeout=2.0,
+                        )
+                        hdrs: dict[str, str] = {}
+                        if cfg.token:
+                            hdrs["Authorization"] = f"Bearer {cfg.token}"
+                        upstream_conn.request(
+                            "GET",
+                            f"/api/liveview/stream?fps={fps_clamped:.1f}",
+                            headers=hdrs,
+                        )
+                        if upstream_conn.sock is not None:
+                            try:
+                                upstream_conn.sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+                            except OSError:
+                                pass
+                        resp = upstream_conn.getresponse()
+                        if resp.status != HTTPStatus.OK:
+                            _close_upstream()
+                            time.sleep(0.15)
+                            continue
+                        upstream_resp = resp
+                        current_node_id = target_id
+                    except Exception:
+                        _close_upstream()
+                        time.sleep(0.15)
+                        continue
+
                 try:
-                    jpeg = ctrl.grab_program_jpeg(width=width, height=height, fit=fit, timeout=3.0)
-                except BridgeError:
-                    time.sleep(0.15)
+                    jpeg = self._read_one_mjpeg_frame(upstream_resp)
+                except TimeoutError:
+                    # Re-check if program_node_id changed while waiting for frame
                     continue
+                except Exception:
+                    _close_upstream()
+                    time.sleep(0.1)
+                    continue
+
+                if jpeg is None:
+                    _close_upstream()
+                    time.sleep(0.1)
+                    continue
+
+                if width and height:
+                    try:
+                        jpeg = _scale_program_jpeg(jpeg, width=width, height=height, fit=fit)
+                    except BridgeError:
+                        pass
+
                 header = (
                     b"--"
                     + boundary
@@ -891,11 +999,10 @@ class _HubRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
-                wait_s = frame_interval - (time.monotonic() - t0)
-                if wait_s > 0.002:
-                    time.sleep(wait_s)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
+        finally:
+            _close_upstream()
 
 
 def create_hub_server(
