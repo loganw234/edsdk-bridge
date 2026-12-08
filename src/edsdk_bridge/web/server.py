@@ -137,6 +137,10 @@ class BridgeWebController:
 
         self._registry = ToolRegistry(manager)
 
+    @property
+    def node_name(self) -> str:
+        return self._node_name
+
     _FOCUS_SPEED_WEIGHTS: dict[int, int] = {1: 1, 2: 4, 3: 16}
 
     def _reset_focus_tracker(self, note: str = "Relative step tracker (no absolute lens encoder)") -> None:

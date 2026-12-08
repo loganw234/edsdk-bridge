@@ -60,6 +60,7 @@ def test_node_info_auth_and_ack_delete(tmp_path: Path) -> None:
             node_name="pi-cam1",
             auth_token=token,
         )
+        assert server.controller.node_name == "pi-cam1"
         base_url, thread = _start_server_thread(server)
         try:
             # Unauthenticated request rejected with 401
